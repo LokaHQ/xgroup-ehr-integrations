@@ -40,7 +40,10 @@ define "LowBackPainCondition":
 
 define "symptom-duration-weeks":
   case
-    when "LowBackPainCondition" is null then 0
+    // No Condition on file at all means the diagnosis itself isn't documented yet --
+    // genuinely unknown, not a measured zero -- so this is null, not 0. That distinction
+    // is what makes "missing required documentation" (payer/rules.py) reachable at all.
+    when "LowBackPainCondition" is null then null
     else weeks between date from FHIRHelpers.ToDateTime("LowBackPainCondition".onset as FHIR.dateTime) and "Evaluation Date"
   end
 

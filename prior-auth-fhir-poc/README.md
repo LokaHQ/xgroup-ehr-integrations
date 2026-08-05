@@ -39,9 +39,14 @@ step runs on a **real CQL engine** (see below), not a mock:
   single source of truth for how each answer is computed.
 - PAS adjudication in [`payer/rules.py`](payer/rules.py) is still a
   small, explicit rule set standing in for a real payer's
-  utilization-management engine (adjudication isn't a CQL concern), and
-  only the synchronous `$submit` happy path is implemented (no async
-  polling, no `$inquire`).
+  utilization-management engine (adjudication isn't a CQL concern).
+  Claims it can decide immediately get a synchronous `ClaimResponse`;
+  claims needing peer-to-peer review (missing required documentation) go
+  through a real async `Task`/`$inquire` polling workflow
+  ([`payer/tasks.py`](payer/tasks.py)) -- simulated in-process (a fixed
+  delay, not a real review queue, not durable across restarts, no real
+  `Subscription`/webhook push), but a genuine async round trip, not a
+  fake status string.
 
 FHIR resources are modeled with [`fhir.resources`](https://pypi.org/project/fhir.resources/)
 (R4B module -- functionally equivalent to R4 for the resources used here;
@@ -62,20 +67,21 @@ authorization for this procedure, documented via a Questionnaire
 
 Adjudication rule (`payer/rules.py`):
 
-1. Missing required answers -> **pended** for peer-to-peer review.
+1. Missing required answers -> **pended** for peer-to-peer review (async,
+   see below).
 2. Red-flag symptoms present -> **approved**, expedited (conservative
    treatment requirement waived).
 3. >= 6 weeks of documented conservative treatment -> **approved**.
 4. Otherwise -> **denied**.
 
-Three mock patients in `provider/chart_data.py` exercise all three
-finalized outcomes:
+Four mock patients in `provider/chart_data.py` exercise all four outcomes:
 
-| Patient ID                        | Chart facts                                   | Outcome              |
-|------------------------------------|------------------------------------------------|-----------------------|
-| `patient-approved-conservative`   | 8 weeks of PT documented, no red flags         | Approved              |
-| `patient-red-flag`                | Red-flag neuro finding, minimal PT             | Approved (expedited)  |
-| `patient-denied`                  | Only 1 week of PT, no red flags                | Denied                |
+| Patient ID                             | Chart facts                                    | Outcome                          |
+|-----------------------------------------|-------------------------------------------------|------------------------------------|
+| `patient-approved-conservative`        | 8 weeks of PT documented, no red flags          | Approved                          |
+| `patient-red-flag`                     | Red-flag neuro finding, minimal PT              | Approved (expedited)              |
+| `patient-denied`                       | Only 1 week of PT, no red flags                 | Denied                            |
+| `patient-pended-incomplete-docs`       | No Condition on file at all (undocumented diagnosis) | Pended -> async peer-to-peer review -> Denied |
 
 Chart dates are anchored to a fixed reference date (`ANCHOR_DATE` in
 `provider/chart_data.py`) rather than "today", so demo output doesn't drift
@@ -88,7 +94,7 @@ provider/            mock EHR (port 8000)
   chart_data.py         patient chart fixtures (Condition/Procedure/Observation)
   crd_client.py          fires the CDS Hooks order-select hook
   dtr_client.py           fetches Questionnaire + Library, evaluates CQL via cql-engine
-  pas_client.py           builds the Claim Bundle, calls payer $submit
+  pas_client.py           builds the Claim Bundle, calls payer $submit, polls $inquire if async
   main.py                /orders orchestrates the whole flow
 
 payer/                mock payer (port 8001)
@@ -98,7 +104,8 @@ payer/                mock payer (port 8001)
   crd.py                 CDS Hooks discovery + order-select service
   dtr.py                 hosts Questionnaires and Libraries
   rules.py               adjudication logic
-  pas.py                 Claim $submit operation
+  tasks.py               in-memory async Task store (simulated peer-to-peer review queue)
+  pas.py                 Claim $submit + $inquire operations
   main.py
 
 cql-engine/           generic CQL evaluation microservice (Java, port 8082)
@@ -170,9 +177,22 @@ sequenceDiagram
 
         Provider->>Payer: POST /Claim/$submit<br/>Parameters{ Bundle[Claim, QuestionnaireResponse, ...] }
         Payer->>Payer: adjudicate(QuestionnaireResponse)<br/>approved / approved-expedited / denied / pended
-        Payer-->>Provider: Parameters{ Bundle[ClaimResponse] }
 
-        Provider-->>Client: trace { decision: outcome, disposition, preAuthRef }
+        alt Immediate decision (approved / approved-expedited / denied)
+            Payer-->>Provider: 200 Parameters{ Bundle[ClaimResponse] }
+        else Pended (missing required documentation)
+            Payer->>Payer: create async Task<br/>schedule background peer-to-peer review
+            Payer-->>Provider: 202 Parameters{ Bundle[Task] } (status: in-progress)
+            loop Poll until resolved
+                Provider->>Payer: POST /Claim/$inquire<br/>{ claimId }
+                Payer-->>Provider: 202 Parameters{ Bundle[Task] }, still in-progress
+            end
+            Note over Payer: background job finishes after a delay<br/>(simulated review, no update received -> denied)
+            Provider->>Payer: POST /Claim/$inquire<br/>{ claimId }
+            Payer-->>Provider: 200 Parameters{ Bundle[ClaimResponse] }, now resolved
+        end
+
+        Provider-->>Client: trace { decision: outcome, disposition, preAuthRef, async, async_review }
     end
 ```
 
@@ -209,17 +229,33 @@ Step by step:
    resource, and POSTs it to the payer's `POST /Claim/$submit`.
 
 6. **Payer adjudicates** -- the payer runs the rules in `payer/rules.py`
-   against the answers (approved / approved-expedited / denied / pended)
-   and returns a `ClaimResponse` wrapped back in `Parameters`.
+   against the answers (approved / approved-expedited / denied / pended).
+   If it can decide immediately, it returns a `ClaimResponse` wrapped in
+   `Parameters` (HTTP 200), same as before. If required documentation is
+   missing, it instead creates an in-memory `Task` (`payer/tasks.py`),
+   schedules a background "peer-to-peer review" job, and returns that
+   `Task` wrapped in `Parameters` (HTTP 202) -- signaling "still being
+   processed."
 
-7. **Response** -- `/orders` returns a single JSON trace with every
+7. **Async resolution (only when pended)** -- `provider/pas_client.py`
+   sees it got a `Task`, not a `ClaimResponse`, and polls the payer's
+   `POST /Claim/$inquire` (with the claim id) every 0.5s. The payer's
+   background job resolves after a fixed delay (simulating review time,
+   `ASYNC_REVIEW_DELAY_SECONDS` in `payer/tasks.py`) to a final
+   `ClaimResponse` -- in this POC, always a denial explaining that no
+   updated documentation was received during the review window. Once
+   `$inquire` returns a `ClaimResponse` instead of a `Task`, polling stops.
+
+8. **Response** -- `/orders` returns a single JSON trace with every
    intermediate artifact: `order`, `crd_cards`, `pa_required`,
-   `questionnaire`, `questionnaire_response`, `claim_response`, and a
+   `questionnaire`, `questionnaire_response`, `claim_response`, whether the
+   request went through the async path (`async`, `async_review`), and a
    summarized `decision` (`outcome`, `disposition`, `preAuthRef`).
 
 So one call to `/orders` walks the entire CRD -> DTR -> PAS round trip
-against the real payer service and hands back everything that happened
-along the way. `scripts/demo.py` shows this for all three demo patients.
+against the real payer service -- transparently polling through an async
+review if one happens -- and hands back everything that happened along
+the way. `scripts/demo.py` shows this for all four demo patients.
 
 ### Example: the step 5 `Claim/$submit` payload
 
@@ -383,8 +419,8 @@ python3 scripts/demo.py
 ```
 
 Prints each stage (order -> CRD card -> DTR prepopulated answers, evaluated
-by the real CQL engine -> PAS decision) for all three patients plus a "no
-PA required" case.
+by the real CQL engine -> PAS decision) for all four patients -- including
+the async peer-to-peer review path -- plus a "no PA required" case.
 
 ### Drive it by hand
 
@@ -392,6 +428,17 @@ PA required" case.
 curl -s -X POST localhost:8000/orders \
   -H "Content-Type: application/json" \
   -d '{"patient_id": "patient-approved-conservative"}' | python3 -m json.tool
+```
+
+To see the async path directly (rather than through the provider's transparent polling), submit
+`patient-pended-incomplete-docs` and watch `$submit` return a `Task` (HTTP 202), then poll
+`$inquire` yourself until it flips to a `ClaimResponse` (HTTP 200):
+
+```bash
+curl -s -X POST localhost:8001/Claim/\$inquire \
+  -H "Content-Type: application/json" \
+  -d '{"resourceType": "Parameters", "parameter": [{"name": "claimId", "valueString": "<claim-id from the $submit response>"}]}' \
+  | python3 -m json.tool
 ```
 
 Other useful endpoints:
@@ -443,7 +490,7 @@ production-ready.
 |---|---|---|
 | Auth | OAuth2/SMART Backend Services on every call | **None** -- plain unauthenticated HTTP |
 | Transport security | TLS/mTLS | **None** -- plain HTTP |
-| Async workflow | `Task`/`Subscription` for pended/long-running decisions | Synchronous-only `$submit`; a "pended" outcome exists in `payer/rules.py` but there's no actual async follow-up mechanism |
+| Async workflow | `Task`/`Subscription` for pended/long-running decisions | `Task`-based async **is implemented** (`payer/tasks.py`, `$inquire` polling) -- but it's an in-memory simulation with a fixed delay, no real review queue, no persistence across restarts, no `Subscription`/webhook push (polling only), and it always resolves to the same outcome regardless of what a real reviewer would decide |
 | Regulatory timing | 72h/7-day SLAs (CMS-0057-F) | Not modeled at all |
 | Profile conformance | Official PAS/CRD/DTR StructureDefinitions, Touchstone-tested | Bare FHIR resources, hand-built, never validated against the real IG artifacts |
 | Terminology | Real, governed value sets | Hardcoded SNOMED codes picked for narrative plausibility |
@@ -455,11 +502,12 @@ production-ready.
 What it does get genuinely right: the DTR step really executes CQL through
 a real CQL engine, wired via the actual `sdc-questionnaire-initialExpression`
 extension pointing at a real `Library` resource -- most "prior auth demos"
-hardcode the answers and skip this entirely. The `$submit` wire format
-(`Parameters` wrapping a `Bundle`) and the CRD CDS Hooks card shape are
-directionally correct, and the three-service split (provider / payer /
-CQL engine) mirrors the real architectural separation between EHR, payer,
-and clinical-logic execution.
+hardcode the answers and skip this entirely. Pended claims really go
+through an async `Task`/`$inquire` round trip instead of a fake status
+string. The `$submit` wire format (`Parameters` wrapping a `Bundle`) and
+the CRD CDS Hooks card shape are directionally correct, and the
+three-service split (provider / payer / CQL engine) mirrors the real
+architectural separation between EHR, payer, and clinical-logic execution.
 
 So: correct shape, missing everything around the shape. Treat this as an
 architecture/mechanism teaching tool, not a starting point for a real
@@ -470,9 +518,13 @@ payer or EHR integration without substantial additional work.
 - Add another policy entry to `payer/pa_policy.py` + a matching
   `Questionnaire`/`Library` pair (`payer/questionnaires.py`,
   `payer/cql_libraries.py`) to model a second procedure.
-- Add another patient to `provider/chart_data.py` to hit the "pended -
-  missing documentation" path (currently unreachable since the demo
-  patients always have all three required answers).
+- Swap the fixed-delay simulated review in `payer/tasks.py` for something
+  that can actually resolve differently -- e.g. a `POST` endpoint a human
+  reviewer calls to supply the missing answer and approve/deny for real,
+  instead of always denying after the delay.
+- Add a real `Subscription` (rest-hook/webhook) as an alternative to
+  polling `$inquire`, matching the PAS IG's other supported notification
+  mechanism.
 - Swap the rules-lite adjudication in `payer/rules.py` for a real
   utilization-management/medical-policy engine to move further toward IG
   conformance (DTR prepopulation already runs on a real CQL engine --

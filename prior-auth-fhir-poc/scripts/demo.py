@@ -20,6 +20,7 @@ SCENARIOS = [
     ("patient-approved-conservative", "72148", "6+ weeks of conservative treatment documented"),
     ("patient-red-flag", "72148", "Red-flag neurologic symptoms present"),
     ("patient-denied", "72148", "Insufficient conservative treatment documented"),
+    ("patient-pended-incomplete-docs", "72148", "Missing documentation -- triggers async peer-to-peer review"),
     ("patient-denied", "99999", "Procedure code with no PA policy on file"),
 ]
 
@@ -36,7 +37,7 @@ def run_scenario(patient_id: str, procedure_code: str, note: str) -> None:
     resp = httpx.post(
         f"{PROVIDER_BASE_URL}/orders",
         json={"patient_id": patient_id, "procedure_code": procedure_code},
-        timeout=10.0,
+        timeout=30.0,  # generous -- the async/pended scenario polls for a few seconds
     )
     resp.raise_for_status()
     trace = resp.json()
@@ -62,8 +63,18 @@ def run_scenario(patient_id: str, procedure_code: str, note: str) -> None:
     for link_id, value in qr_items.items():
         print(f"     - {link_id}: {value}")
 
+    if trace.get("async"):
+        review = trace["async_review"]
+        print(
+            f"4. PAS submit -> payer returned a Task (still under review); "
+            f"polled Claim/$inquire {review['polls']}x over {review['waited_seconds']}s until resolved"
+        )
+        step = "5"
+    else:
+        step = "4"
+
     decision = trace["decision"]
-    print("4. PAS decision:")
+    print(f"{step}. PAS decision:")
     print(f"     - outcome      : {decision['outcome']}")
     print(f"     - disposition  : {decision['disposition']}")
     print(f"     - preAuthRef   : {decision['preAuthRef']}")

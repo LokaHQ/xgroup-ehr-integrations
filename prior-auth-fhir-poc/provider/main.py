@@ -99,9 +99,15 @@ async def place_order(order: PlaceOrderRequest):
     questionnaire_response = build_questionnaire_response(questionnaire, order.patient_id, answers)
     trace["questionnaire_response"] = _to_dict(questionnaire_response)
 
-    # 4. PAS: submit Claim + QuestionnaireResponse Bundle to the payer.
-    claim_response = await submit_pas(chart, order.patient_id, service_request, questionnaire_response)
+    # 4. PAS: submit Claim + QuestionnaireResponse Bundle to the payer. If the payer can't
+    #    decide immediately, this transparently polls Claim/$inquire until it resolves.
+    claim_response, async_info = await submit_pas(
+        chart, order.patient_id, service_request, questionnaire_response
+    )
     trace["claim_response"] = _to_dict(claim_response)
+    trace["async"] = bool(async_info)
+    if async_info:
+        trace["async_review"] = async_info
     trace["decision"] = {
         "outcome": claim_response.outcome,
         "disposition": claim_response.disposition,
