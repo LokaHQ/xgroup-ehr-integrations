@@ -1,0 +1,71 @@
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "fullUrl": "urn:uuid:a1bf5ede-1d9d-45d0-81f2-9fdf405b2a3a",
+      "resource": {
+        "resourceType": "Patient",
+        "id": "patient-denied",
+        "name": [
+          {
+            "family": "Okafor",
+            "given": [
+              "Grace"
+            ]
+          }
+        ],
+        "gender": "female",
+        "birthDate": "1990-07-22"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:fd82aa32-cbff-4c6a-80d0-dcffc629f2b0",
+      "resource": {
+        "resourceType": "Condition",
+        "id": "condition-lbp-patient-denied",
+        "clinicalStatus": {
+          "coding": [
+            {
+              "code": "active"
+            }
+          ]
+        },
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "279039007",
+              "display": "Low back pain"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-denied"
+        },
+        "onsetDateTime": "2026-07-11"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:c02edf62-3fe0-4692-ba2c-dff479327a55",
+      "resource": {
+        "resourceType": "Procedure",
+        "id": "procedure-pt-patient-denied-1",
+        "status": "completed",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "91251008",
+              "display": "Physical therapy"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-denied"
+        },
+        "performedDateTime": "2026-07-25"
+      }
+    }
+  ]
+}

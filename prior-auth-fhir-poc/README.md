@@ -1,0 +1,436 @@
+# Prior Authorization FHIR POC
+
+A mock provider (EHR) and payer implementing the Da Vinci prior-authorization
+workflow end to end:
+
+```
+Provider places an order
+        |
+        v
+CRD  (CDS Hooks order-select) -- payer returns a PA-required card
+        |
+        v
+DTR  (Documentation)          -- Questionnaire + CQL Library fetched,
+                                  evaluated by a real CQL engine against
+                                  the chart to prepopulate answers
+        |
+        v
+PAS  (Claim $submit)          -- Claim + QuestionnaireResponse Bundle submitted
+        |
+        v
+Payer decision                -- ClaimResponse: approved / denied / pended
+```
+
+This is a **POC**, not a fully spec-conformant implementation of the Da
+Vinci CRD / DTR / PAS Implementation Guides -- but the DTR prepopulation
+step runs on a **real CQL engine** (see below), not a mock:
+
+- CDS Hooks cards use a simplified `coverage-information` extension (a
+  couple of fields) rather than the full CRD IG extension.
+- DTR prepopulation is real: the payer hosts an actual CQL `Library`
+  ([`payer/cql_libraries.py`](payer/cql_libraries.py)) linked from the
+  Questionnaire via the SDC `initialExpression` extension
+  ([`payer/questionnaires.py`](payer/questionnaires.py)). The provider
+  ([`provider/dtr_client.py`](provider/dtr_client.py)) resolves that
+  extension, fetches the Library, and evaluates its CQL against the
+  patient's chart using [`cql-engine/`](cql-engine/) -- a Java sidecar
+  built on `cqframework`'s CQL-to-ELM translator and `cql-engine`
+  evaluator. No Python re-implements the measures; the CQL text is the
+  single source of truth for how each answer is computed.
+- PAS adjudication in [`payer/rules.py`](payer/rules.py) is still a
+  small, explicit rule set standing in for a real payer's
+  utilization-management engine (adjudication isn't a CQL concern), and
+  only the synchronous `$submit` happy path is implemented (no async
+  polling, no `$inquire`).
+
+FHIR resources are modeled with [`fhir.resources`](https://pypi.org/project/fhir.resources/)
+(R4B module -- functionally equivalent to R4 for the resources used here;
+R4B was picked because it's the newest `fhir.resources` line compatible
+with Pydantic v2, which FastAPI 0.115 requires).
+
+## The clinical scenario
+
+Every demo run is the same order: an **MRI lumbar spine without contrast**
+(CPT `72148`). The payer's policy (`payer/pa_policy.py`) requires prior
+authorization for this procedure, documented via a Questionnaire
+(`payer/questionnaires.py`) covering:
+
+- `symptom-duration-weeks`
+- `conservative-treatment-weeks` (PT, NSAIDs, etc.)
+- `red-flag-symptoms` (progressive neuro deficit, cauda equina, etc.)
+- `prior-imaging` (optional)
+
+Adjudication rule (`payer/rules.py`):
+
+1. Missing required answers -> **pended** for peer-to-peer review.
+2. Red-flag symptoms present -> **approved**, expedited (conservative
+   treatment requirement waived).
+3. >= 6 weeks of documented conservative treatment -> **approved**.
+4. Otherwise -> **denied**.
+
+Three mock patients in `provider/chart_data.py` exercise all three
+finalized outcomes:
+
+| Patient ID                        | Chart facts                                   | Outcome              |
+|------------------------------------|------------------------------------------------|-----------------------|
+| `patient-approved-conservative`   | 8 weeks of PT documented, no red flags         | Approved              |
+| `patient-red-flag`                | Red-flag neuro finding, minimal PT             | Approved (expedited)  |
+| `patient-denied`                  | Only 1 week of PT, no red flags                | Denied                |
+
+Chart dates are anchored to a fixed reference date (`ANCHOR_DATE` in
+`provider/chart_data.py`) rather than "today", so demo output doesn't drift
+as the calendar advances.
+
+## Architecture
+
+```
+provider/            mock EHR (port 8000)
+  chart_data.py         patient chart fixtures (Condition/Procedure/Observation)
+  crd_client.py          fires the CDS Hooks order-select hook
+  dtr_client.py           fetches Questionnaire + Library, evaluates CQL via cql-engine
+  pas_client.py           builds the Claim Bundle, calls payer $submit
+  main.py                /orders orchestrates the whole flow
+
+payer/                mock payer (port 8001)
+  pa_policy.py           which procedure codes require PA
+  questionnaires.py      DTR Questionnaire definitions (with initialExpression extensions)
+  cql_libraries.py       DTR CQL Library content (the actual clinical logic)
+  crd.py                 CDS Hooks discovery + order-select service
+  dtr.py                 hosts Questionnaires and Libraries
+  rules.py               adjudication logic
+  pas.py                 Claim $submit operation
+  main.py
+
+cql-engine/           generic CQL evaluation microservice (Java, port 8082)
+  translates CQL -> ELM and evaluates it against a FHIR Bundle supplied
+  inline in the request -- no live FHIR server, no domain-specific logic
+  baked in. See cql-engine/ for build/run details.
+
+shared/
+  cds_hooks.py           CDS Hooks wire-format Pydantic models
+  fhir_utils.py          Bundle/Parameters helpers, FHIR JSON response helper
+```
+
+The provider always calls the payer, and the payer's questionnaire logic
+always runs through the cql-engine sidecar, over real HTTP -- there's no
+in-process shortcut anywhere, so all three services genuinely exercise the
+wire format between them. Default base URLs: `PAYER_BASE_URL`
+(`http://localhost:8001`) and `CQL_ENGINE_BASE_URL` (`http://localhost:8082`).
+
+### A note on `fhir.resources` + FastAPI
+
+`fhir.resources` models are Pydantic v1 (via Pydantic v2's `pydantic.v1`
+compat shim), while FastAPI/Pydantic v2 don't understand them as
+`response_model`s. Endpoints that return FHIR resources build them with
+`fhir.resources` classes and serialize with `shared.fhir_utils.fhir_response()`,
+which calls the resource's own `.json()` (so FHIR choice-type fields like
+`value[x]` serialize correctly) and wraps it in a Starlette `JSONResponse`
+with `application/fhir+json`. CDS Hooks payloads (cards, discovery) are
+plain Pydantic v2 models and go through FastAPI's normal response handling.
+
+## What happens on `POST /orders`
+
+Hitting `POST /orders` on the provider (port 8000) triggers the full
+orchestration in `provider/main.py`'s `place_order()`. For a request like:
+
+```bash
+curl -X POST localhost:8000/orders -H "Content-Type: application/json" \
+  -d '{"patient_id": "patient-approved-conservative", "procedure_code": "72148"}'
+```
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant Provider as Provider (EHR)<br/>:8000
+    participant Payer as Payer<br/>:8001
+    participant CQL as cql-engine<br/>:8082
+
+    Client->>Provider: POST /orders<br/>{patient_id, procedure_code}
+    Provider->>Provider: look up chart<br/>build draft ServiceRequest
+
+    Provider->>Payer: POST /cds-services/crd-order-select<br/>(CDS Hooks, draftOrders Bundle)
+    Payer->>Payer: look up procedure code<br/>in PA policy table
+    Payer-->>Provider: CDS Hooks response (cards)
+
+    alt No PA required (no policy match)
+        Provider-->>Client: trace { pa_required: false }
+    else PA required
+        Provider->>Payer: GET /Questionnaire/{id}
+        Payer-->>Provider: Questionnaire (items carry initialExpression extensions)
+
+        Provider->>Provider: resolve initialExpression -><br/>Library canonical reference + CQL expression name
+        Provider->>Payer: GET /Library/{id}
+        Payer-->>Provider: Library (base64-encoded CQL text)
+
+        Provider->>CQL: POST /evaluate<br/>{ library: cql text, parameters: { Evaluation Date }, patientBundle: chart }
+        CQL->>CQL: translate CQL -> ELM<br/>evaluate against patientBundle
+        CQL-->>Provider: { results: { symptom-duration-weeks, conservative-treatment-weeks, red-flag-symptoms } }
+
+        Provider->>Provider: build QuestionnaireResponse from CQL results
+
+        Provider->>Payer: POST /Claim/$submit<br/>Parameters{ Bundle[Claim, QuestionnaireResponse, ...] }
+        Payer->>Payer: adjudicate(QuestionnaireResponse)<br/>approved / approved-expedited / denied / pended
+        Payer-->>Provider: Parameters{ Bundle[ClaimResponse] }
+
+        Provider-->>Client: trace { decision: outcome, disposition, preAuthRef }
+    end
+```
+
+Step by step:
+
+1. **Chart lookup** -- looks up `patient_id` in the mock chart data
+   (`provider/chart_data.py`). 404s if unknown.
+
+2. **Order placed** -- builds a draft FHIR `ServiceRequest` for the
+   procedure code (`provider/crd_client.py`'s `build_draft_service_request`).
+
+3. **CRD check** -- wraps that `ServiceRequest` in a Bundle and POSTs a CDS
+   Hooks `order-select` request to the payer at
+   `http://localhost:8001/cds-services/crd-order-select`. The payer looks
+   the code up in its policy table (`payer/pa_policy.py`) and returns a
+   card. If the code isn't in the policy table (e.g. `99999`), no card
+   comes back and the flow **stops here** -- `pa_required: false`, order
+   can proceed with no PA needed.
+
+4. **DTR** -- if a card says PA is required, the provider fetches the
+   `Questionnaire` from the payer (`GET /Questionnaire/lumbar-mri-pa`).
+   Each auto-populatable item carries an SDC `initialExpression` extension
+   naming a CQL `define` and a `Library` canonical reference
+   (`provider/dtr_client.py`). The provider fetches that `Library`
+   (`GET /Library/lumbar-mri-pa-cql`), decodes its base64 CQL text, and
+   POSTs it -- along with the patient's `Condition`/`Procedure`/`Observation`
+   history as a FHIR Bundle -- to the `cql-engine` sidecar's `POST /evaluate`.
+   `cql-engine` translates the CQL to ELM and evaluates it for real (symptom
+   duration, weeks of PT, red-flag findings), returning the computed values
+   used to build the `QuestionnaireResponse`.
+
+5. **PAS submit** -- assembles a `Claim` + the `QuestionnaireResponse`
+   (+ `Patient`/`Coverage`) into a Bundle, wraps it in a `Parameters`
+   resource, and POSTs it to the payer's `POST /Claim/$submit`.
+
+6. **Payer adjudicates** -- the payer runs the rules in `payer/rules.py`
+   against the answers (approved / approved-expedited / denied / pended)
+   and returns a `ClaimResponse` wrapped back in `Parameters`.
+
+7. **Response** -- `/orders` returns a single JSON trace with every
+   intermediate artifact: `order`, `crd_cards`, `pa_required`,
+   `questionnaire`, `questionnaire_response`, `claim_response`, and a
+   summarized `decision` (`outcome`, `disposition`, `preAuthRef`).
+
+So one call to `/orders` walks the entire CRD -> DTR -> PAS round trip
+against the real payer service and hands back everything that happened
+along the way. `scripts/demo.py` shows this for all three demo patients.
+
+### Example: the step 5 `Claim/$submit` payload
+
+This is a real payload generated by the actual code (not hand-written) for
+`patient-approved-conservative` -- exactly what `provider/pas_client.py`
+POSTs to `payer:8001/Claim/$submit`:
+
+```json
+{
+  "resourceType": "Parameters",
+  "parameter": [
+    {
+      "name": "resource",
+      "resource": {
+        "resourceType": "Bundle",
+        "type": "collection",
+        "entry": [
+          {
+            "fullUrl": "urn:uuid:862144d2-eafb-482f-bca5-6c8db783f792",
+            "resource": {
+              "resourceType": "Claim",
+              "id": "claim-e2e652da",
+              "status": "active",
+              "type": {
+                "coding": [
+                  { "system": "http://terminology.hl7.org/CodeSystem/claim-type", "code": "professional" }
+                ]
+              },
+              "use": "preauthorization",
+              "patient": { "reference": "Patient/patient-approved-conservative" },
+              "created": "2026-08-01",
+              "insurer": { "display": "Acme Payer" },
+              "provider": { "display": "Acme Medical Group" },
+              "priority": {
+                "coding": [
+                  { "system": "http://terminology.hl7.org/CodeSystem/processpriority", "code": "normal" }
+                ]
+              },
+              "insurance": [
+                {
+                  "sequence": 1,
+                  "focal": true,
+                  "coverage": { "reference": "Coverage/coverage-patient-approved-conservative" }
+                }
+              ],
+              "item": [
+                {
+                  "sequence": 1,
+                  "productOrService": {
+                    "coding": [
+                      { "system": "http://www.ama-assn.org/go/cpt", "code": "72148", "display": "MRI Lumbar Spine without contrast" }
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "fullUrl": "urn:uuid:9db9ad32-3ddf-4375-91a3-5ad61fa3f530",
+            "resource": {
+              "resourceType": "QuestionnaireResponse",
+              "id": "qr-d06bf91d",
+              "questionnaire": "Questionnaire/lumbar-mri-pa",
+              "status": "completed",
+              "subject": { "reference": "Patient/patient-approved-conservative" },
+              "authored": "2026-08-01",
+              "item": [
+                { "linkId": "symptom-duration-weeks", "answer": [{ "valueInteger": 10 }] },
+                { "linkId": "conservative-treatment-weeks", "answer": [{ "valueInteger": 8 }] },
+                { "linkId": "red-flag-symptoms", "answer": [{ "valueBoolean": false }] }
+              ]
+            }
+          },
+          {
+            "fullUrl": "urn:uuid:d40bc8f4-f665-4dac-a3a1-02482bc13c7b",
+            "resource": {
+              "resourceType": "Patient",
+              "id": "patient-approved-conservative",
+              "name": [{ "family": "Alvarez", "given": ["Maria"] }],
+              "gender": "female",
+              "birthDate": "1975-03-14"
+            }
+          },
+          {
+            "fullUrl": "urn:uuid:83b94e46-f90b-4e9a-b599-2d10bf10ec08",
+            "resource": {
+              "resourceType": "Coverage",
+              "id": "coverage-patient-approved-conservative",
+              "status": "active",
+              "subscriberId": "MBR-1001",
+              "beneficiary": { "reference": "Patient/patient-approved-conservative" },
+              "payor": [{ "display": "Acme Payer" }]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+A few things worth noting about the shape:
+
+- It's a `Parameters` resource with a single `resource` parameter carrying
+  the `Bundle` -- that's the PAS `$submit` operation calling convention,
+  not a bare Bundle POST.
+- The `Bundle` is `type: collection` with four entries: `Claim`,
+  `QuestionnaireResponse`, `Patient`, `Coverage` -- the questionnaire
+  answers are exactly what the real CQL evaluation in `cql-engine`
+  computed from this patient's chart (10 weeks of symptoms, 8 weeks of
+  conservative treatment, no red flags), which is why `payer/rules.py`
+  approves this one.
+- Try it yourself against the running payer:
+  ```bash
+  curl -X POST localhost:8001/Claim/\$submit \
+    -H "Content-Type: application/fhir+json" \
+    -d @payload.json
+  ```
+  which returns a matching `Parameters{ Bundle[ClaimResponse] }` with
+  `disposition: "Approved"`.
+
+## Running it
+
+`cql-engine` needs **JDK 17+** to build and run (its `cqf-fhir-cql`/`cqf-fhir-utility`
+dependencies ship class files that require it) -- if your default `java`/`mvn` resolve to
+an older JDK, point `JAVA_HOME` at a 17+ install for the commands below (macOS + Homebrew:
+`brew install openjdk`, then `JAVA_HOME="$(brew --prefix openjdk)/libexec/openjdk.jdk/Contents/Home"`).
+Docker Compose doesn't need this -- it builds `cql-engine` in its own `maven:3.9-eclipse-temurin-17`
+container regardless of your host JDK.
+
+### Option 1: Docker Compose
+
+```bash
+docker compose up --build
+```
+
+Payer on `:8001`, `cql-engine` on `:8082`, provider on `:8000`.
+
+### Option 2: Locally
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+# terminal 1
+uvicorn payer.main:app --port 8001
+
+# terminal 2 (JDK 17+ on PATH/JAVA_HOME -- see note above)
+cd cql-engine && mvn clean package && java -jar target/cql-engine.jar
+
+# terminal 3
+uvicorn provider.main:app --port 8000
+```
+
+### Run the demo
+
+With all three services up:
+
+```bash
+python3 scripts/demo.py
+```
+
+Prints each stage (order -> CRD card -> DTR prepopulated answers, evaluated
+by the real CQL engine -> PAS decision) for all three patients plus a "no
+PA required" case.
+
+### Drive it by hand
+
+```bash
+curl -s -X POST localhost:8000/orders \
+  -H "Content-Type: application/json" \
+  -d '{"patient_id": "patient-approved-conservative"}' | python3 -m json.tool
+```
+
+Other useful endpoints:
+
+```bash
+curl localhost:8000/patients                                  # list demo patient IDs
+curl localhost:8000/patients/patient-red-flag/chart            # inspect chart data
+curl localhost:8001/cds-services                               # CDS Hooks discovery
+curl localhost:8001/Questionnaire/lumbar-mri-pa                 # DTR questionnaire
+curl localhost:8001/Library/lumbar-mri-pa-cql                   # DTR CQL Library (base64 content)
+curl localhost:8082/health                                      # cql-engine health check
+```
+
+`cql-engine/` also has its own standalone acceptance test (translates + evaluates the real
+CQL library against all three patient fixtures and checks the exact expected values) that
+doesn't require the other two services running: `cd cql-engine && ./scripts/run_acceptance_test.sh`.
+
+### Tests
+
+```bash
+python3 -m pytest tests/ -v
+```
+
+Spins up all three services as real subprocesses on dedicated test ports
+(building `cql-engine/target/cql-engine.jar` first via `mvn` if it doesn't
+already exist -- requires JDK 17+ findable via `/usr/libexec/java_home -v 17+`,
+`brew --prefix openjdk`, or plain `java` on PATH) and runs the full flow for
+each scenario -- a real integration test of the HTTP + CQL evaluation
+contract between services, not mocks.
+
+## Extending this POC
+
+- Add another policy entry to `payer/pa_policy.py` + a matching
+  `Questionnaire`/`Library` pair (`payer/questionnaires.py`,
+  `payer/cql_libraries.py`) to model a second procedure.
+- Add another patient to `provider/chart_data.py` to hit the "pended -
+  missing documentation" path (currently unreachable since the demo
+  patients always have all three required answers).
+- Swap the rules-lite adjudication in `payer/rules.py` for a real
+  utilization-management/medical-policy engine to move further toward IG
+  conformance (DTR prepopulation already runs on a real CQL engine --
+  see `cql-engine/`).

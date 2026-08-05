@@ -1,0 +1,27 @@
+services:
+  payer:
+    build:
+      context: .
+      dockerfile: payer/Dockerfile
+    ports:
+      - "8001:8001"
+
+  cql-engine:
+    build:
+      context: .
+      dockerfile: cql-engine/Dockerfile
+    ports:
+      - "8082:8082"
+
+  provider:
+    build:
+      context: .
+      dockerfile: provider/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      PAYER_BASE_URL: "http://payer:8001"
+      CQL_ENGINE_BASE_URL: "http://cql-engine:8082"
+    depends_on:
+      - payer
+      - cql-engine

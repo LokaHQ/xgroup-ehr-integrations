@@ -1,0 +1,134 @@
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "fullUrl": "urn:uuid:5789bdbb-c7b6-4b38-bd33-5d29674a39b3",
+      "resource": {
+        "resourceType": "Patient",
+        "id": "patient-approved-conservative",
+        "name": [
+          {
+            "family": "Alvarez",
+            "given": [
+              "Maria"
+            ]
+          }
+        ],
+        "gender": "female",
+        "birthDate": "1975-03-14"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:9e5f0582-54c0-45f1-a78f-743b54099396",
+      "resource": {
+        "resourceType": "Condition",
+        "id": "condition-lbp-patient-approved-conservative",
+        "clinicalStatus": {
+          "coding": [
+            {
+              "code": "active"
+            }
+          ]
+        },
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "279039007",
+              "display": "Low back pain"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-approved-conservative"
+        },
+        "onsetDateTime": "2026-05-23"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:9b388ecf-fd26-49e6-abe3-fcee81286775",
+      "resource": {
+        "resourceType": "Procedure",
+        "id": "procedure-pt-patient-approved-conservative-1",
+        "status": "completed",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "91251008",
+              "display": "Physical therapy"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-approved-conservative"
+        },
+        "performedDateTime": "2026-06-06"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:4638949d-6cd9-4962-9f8a-42df21076102",
+      "resource": {
+        "resourceType": "Procedure",
+        "id": "procedure-pt-patient-approved-conservative-2",
+        "status": "completed",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "91251008",
+              "display": "Physical therapy"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-approved-conservative"
+        },
+        "performedDateTime": "2026-06-20"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:e849c1f1-d2c9-4dd7-9eab-df7fcfc5a9a8",
+      "resource": {
+        "resourceType": "Procedure",
+        "id": "procedure-pt-patient-approved-conservative-3",
+        "status": "completed",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "91251008",
+              "display": "Physical therapy"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-approved-conservative"
+        },
+        "performedDateTime": "2026-07-04"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:d1507dad-a8ea-4a63-b6f8-052286a021de",
+      "resource": {
+        "resourceType": "Procedure",
+        "id": "procedure-pt-patient-approved-conservative-4",
+        "status": "completed",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "91251008",
+              "display": "Physical therapy"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-approved-conservative"
+        },
+        "performedDateTime": "2026-07-18"
+      }
+    }
+  ]
+}

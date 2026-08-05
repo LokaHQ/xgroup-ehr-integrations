@@ -1,0 +1,72 @@
+{
+  "resourceType": "Bundle",
+  "type": "collection",
+  "entry": [
+    {
+      "fullUrl": "urn:uuid:8b3c476c-235d-4fe3-ba11-391c9937992b",
+      "resource": {
+        "resourceType": "Patient",
+        "id": "patient-red-flag",
+        "name": [
+          {
+            "family": "Chen",
+            "given": [
+              "David"
+            ]
+          }
+        ],
+        "gender": "male",
+        "birthDate": "1988-11-02"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:a8d3a4e3-f460-41e5-b7fc-15089970b217",
+      "resource": {
+        "resourceType": "Condition",
+        "id": "condition-lbp-patient-red-flag",
+        "clinicalStatus": {
+          "coding": [
+            {
+              "code": "active"
+            }
+          ]
+        },
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "279039007",
+              "display": "Low back pain"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-red-flag"
+        },
+        "onsetDateTime": "2026-07-18"
+      }
+    },
+    {
+      "fullUrl": "urn:uuid:1596eb6a-9572-4abe-8006-8fec1225ad98",
+      "resource": {
+        "resourceType": "Observation",
+        "id": "observation-redflag-patient-red-flag",
+        "status": "final",
+        "code": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "298180004",
+              "display": "Progressive neurologic deficit"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "Patient/patient-red-flag"
+        },
+        "effectiveDateTime": "2026-07-25",
+        "valueBoolean": true
+      }
+    }
+  ]
+}
