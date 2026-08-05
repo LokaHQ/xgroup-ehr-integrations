@@ -422,6 +422,49 @@ already exist -- requires JDK 17+ findable via `/usr/libexec/java_home -v 17+`,
 each scenario -- a real integration test of the HTTP + CQL evaluation
 contract between services, not mocks.
 
+## How close is this to production?
+
+**Not close.** The workflow *mechanism* is correct, but there's an entire
+security/compliance/async layer real implementations require that this POC
+doesn't have -- grounded against the actual [Da Vinci PAS
+IG](https://build.fhir.org/ig/HL7/davinci-pas/en/), the [CMS-0057-F
+Interoperability and Prior Authorization Final
+Rule](https://www.cms.gov/newsroom/fact-sheets/cms-interoperability-prior-authorization-final-rule-cms-0057-f)
+(which mandates a Prior Authorization FHIR API from impacted payers by
+**January 1, 2027**, with decisions required within 72 hours for urgent
+requests and 7 calendar days for standard ones), and HL7's own official
+[reference implementation](https://github.com/HL7-DaVinci/prior-auth) (Java/
+Spring Boot) -- which already has OAuth2 client-credentials + JWT auth, TLS,
+`AuditEvent` audit trails, and async `Task`/`Subscription` support, and
+*still* documents itself as a conformance-testing reference, not
+production-ready.
+
+| Concern | Real production requirement | This POC |
+|---|---|---|
+| Auth | OAuth2/SMART Backend Services on every call | **None** -- plain unauthenticated HTTP |
+| Transport security | TLS/mTLS | **None** -- plain HTTP |
+| Async workflow | `Task`/`Subscription` for pended/long-running decisions | Synchronous-only `$submit`; a "pended" outcome exists in `payer/rules.py` but there's no actual async follow-up mechanism |
+| Regulatory timing | 72h/7-day SLAs (CMS-0057-F) | Not modeled at all |
+| Profile conformance | Official PAS/CRD/DTR StructureDefinitions, Touchstone-tested | Bare FHIR resources, hand-built, never validated against the real IG artifacts |
+| Terminology | Real, governed value sets | Hardcoded SNOMED codes picked for narrative plausibility |
+| CQL execution | Pre-registered, versioned, signed Libraries only | `cql-engine`'s `/evaluate` executes arbitrary CQL text from any caller with **zero sandboxing** -- a genuine security hole if ever exposed beyond localhost, not just a missing feature |
+| Adjudication | Real utilization-management/medical-necessity engine, often with human review | A 4-line Python `if` chain in `payer/rules.py` |
+| Persistence/audit | Durable storage, `AuditEvent` trails | Fully in-memory, nothing survives a restart, no audit log |
+| Observability | Logging, metrics, tracing, rate limiting | None |
+
+What it does get genuinely right: the DTR step really executes CQL through
+a real CQL engine, wired via the actual `sdc-questionnaire-initialExpression`
+extension pointing at a real `Library` resource -- most "prior auth demos"
+hardcode the answers and skip this entirely. The `$submit` wire format
+(`Parameters` wrapping a `Bundle`) and the CRD CDS Hooks card shape are
+directionally correct, and the three-service split (provider / payer /
+CQL engine) mirrors the real architectural separation between EHR, payer,
+and clinical-logic execution.
+
+So: correct shape, missing everything around the shape. Treat this as an
+architecture/mechanism teaching tool, not a starting point for a real
+payer or EHR integration without substantial additional work.
+
 ## Extending this POC
 
 - Add another policy entry to `payer/pa_policy.py` + a matching
