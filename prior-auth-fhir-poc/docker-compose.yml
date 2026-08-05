@@ -22,6 +22,7 @@ services:
     environment:
       PAYER_BASE_URL: "http://payer:8001"
       CQL_ENGINE_BASE_URL: "http://cql-engine:8082"
+      PROVIDER_BASE_URL: "http://provider:8000"
     depends_on:
       - payer
       - cql-engine

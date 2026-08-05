@@ -1,21 +1,30 @@
 """
-PAS (Prior Authorization Support) $submit and $inquire operations.
+PAS (Prior Authorization Support) $submit, $inquire, and Subscription
+operations.
 
-Reference: Da Vinci PAS IG (http://hl7.org/fhir/us/davinci-pas/). Claims
-the payer can adjudicate immediately (approved/denied) get a synchronous
-ClaimResponse, same as before. Claims that need peer-to-peer review
-(missing required documentation) instead get an async Task: `$submit`
-returns that Task right away (HTTP 202), a background job "reviews" the
-claim after a short delay, and the client polls `$inquire` until a final
-ClaimResponse is available. This POC implements the happy path only --
-Task resolution here is simulated in-process (not a real review queue),
-not durable across restarts, and always resolves to the same outcome.
+Reference: Da Vinci PAS IG (http://hl7.org/fhir/us/davinci-pas/). Per the
+IG's specification.md, `$submit` **SHOULD** respond synchronously within
+15 seconds with a ClaimResponse -- there is no Task/202 branch in the real
+operation definition, even for a claim that needs peer-to-peer review: that
+case still gets a ClaimResponse back immediately, just a pended one (see
+`PENDED_EXTENSION_URL`). The IG then **SHALL**s a subscription-based
+mechanism for the client to learn when it resolves; `$inquire` exists for
+out-of-band status checks but the IG explicitly says it **SHOULD NOT** be
+polled while waiting for a result.
+
+This POC implements that shape: pended claims get a synchronous pended
+ClaimResponse, a background job "reviews" them after a short delay, and if
+the client registered a Subscription (`POST /Subscription`), the resolved
+ClaimResponse is pushed to it via a rest-hook POST. Task resolution here is
+simulated in-process (not a real review queue), not durable across
+restarts, and always resolves to the same outcome.
 """
 from __future__ import annotations
 
 import asyncio
 import uuid
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fhir.resources.R4B.claim import Claim
 from fhir.resources.R4B.claimresponse import (
@@ -25,16 +34,18 @@ from fhir.resources.R4B.claimresponse import (
 )
 from fhir.resources.R4B.codeableconcept import CodeableConcept
 from fhir.resources.R4B.parameters import Parameters
+from fhir.resources.R4B.subscription import Subscription
 
 from payer.rules import AdjudicationResult, adjudicate
-from payer.tasks import (
+from payer.subscriptions import (
     ASYNC_REVIEW_DELAY_SECONDS,
-    build_task_resource,
-    create_task,
-    get_task_by_claim_id,
-    resolve_task,
+    get_claim_record,
+    get_subscription,
+    register_subscription,
+    save_claim_response,
 )
 from shared.fhir_utils import (
+    PENDED_EXTENSION_URL,
     bundle_resources_of_type,
     fhir_response,
     make_bundle,
@@ -47,7 +58,10 @@ router = APIRouter()
 _OUTCOME_TO_FHIR_OUTCOME = {
     "approved": "complete",
     "denied": "complete",
-    "pended": "queued",
+    # A pended decision is still a *complete* response to the $submit call
+    # itself -- "complete" / "error" / "partial" are the only valid
+    # ClaimResponse.outcome codes -- it's just not a final adjudication yet.
+    "pended": "complete",
 }
 
 
@@ -65,6 +79,7 @@ def _build_claim_response(claim: Claim, result: AdjudicationResult) -> ClaimResp
         outcome=_OUTCOME_TO_FHIR_OUTCOME[result.outcome],
         disposition=result.disposition,
         preAuthRef=pre_auth_ref,
+        extension=[{"url": PENDED_EXTENSION_URL, "valueBoolean": True}] if result.outcome == "pended" else None,
         item=[
             ClaimResponseItem(
                 itemSequence=item.sequence,
@@ -81,9 +96,24 @@ def _build_claim_response(claim: Claim, result: AdjudicationResult) -> ClaimResp
     )
 
 
-async def _run_peer_to_peer_review(task_id: str, claim: Claim, original_reason: str) -> None:
+async def _notify_subscriber(claim_id: str, claim_response: ClaimResponse) -> None:
+    subscription = get_subscription(claim_id)
+    if subscription is None:
+        return  # client never registered for updates -- nothing to push
+    notification_bundle = make_bundle([claim_response], bundle_type="collection")
+    payload = wrap_bundle_in_parameters(notification_bundle)
+    async with httpx.AsyncClient() as client:
+        await client.post(
+            subscription.channel.endpoint,
+            content=payload.json(exclude_none=True),
+            headers={"Content-Type": "application/fhir+json"},
+        )
+
+
+async def _run_peer_to_peer_review(claim: Claim, original_reason: str) -> None:
     """Simulates a peer-to-peer review queue: waits a fixed delay, then
-    finalizes the claim. In this POC nothing ever supplies the missing
+    finalizes the claim and pushes the result to any registered
+    Subscription. In this POC nothing ever supplies the missing
     documentation mid-review, so it always resolves to a denial explaining
     what was missing -- a real reviewer might instead reach the provider,
     get the missing data, and approve."""
@@ -97,7 +127,8 @@ async def _run_peer_to_peer_review(task_id: str, claim: Claim, original_reason: 
         ),
     )
     claim_response = _build_claim_response(claim, final_result)
-    resolve_task(task_id, claim_response)
+    save_claim_response(claim.id, claim_response, status="resolved")
+    await _notify_subscriber(claim.id, claim_response)
 
 
 @router.post("/Claim/$submit")
@@ -123,20 +154,24 @@ async def claim_submit(request: Request, background_tasks: BackgroundTasks):
     qr = questionnaire_responses[0]
 
     result = adjudicate(qr)
+    claim_response = _build_claim_response(claim, result)
 
     if result.outcome == "pended":
-        task = create_task(claim.id)
-        background_tasks.add_task(_run_peer_to_peer_review, task.id, claim, result.reason)
-        response_bundle = make_bundle([build_task_resource(task)], bundle_type="collection")
-        return fhir_response(wrap_bundle_in_parameters(response_bundle), status_code=202)
+        save_claim_response(claim.id, claim_response, status="pended")
+        background_tasks.add_task(_run_peer_to_peer_review, claim, result.reason)
+    else:
+        save_claim_response(claim.id, claim_response, status="resolved")
 
-    claim_response = _build_claim_response(claim, result)
     response_bundle = make_bundle([claim_response], bundle_type="collection")
     return fhir_response(wrap_bundle_in_parameters(response_bundle))
 
 
 @router.post("/Claim/$inquire")
 async def claim_inquire(request: Request):
+    """Out-of-band status lookup for a previously-submitted claim. Per the
+    IG this exists for a client (or another interested system) to check on
+    an old request -- it is not the mechanism for learning that a pended
+    claim just resolved; that's what the Subscription push below is for."""
     body = await request.json()
     claim_id = next(
         (p.get("valueString") for p in body.get("parameter", []) if p.get("name") == "claimId"),
@@ -145,13 +180,33 @@ async def claim_inquire(request: Request):
     if not claim_id:
         raise HTTPException(status_code=400, detail="Parameters must include a 'claimId' valueString")
 
-    task = get_task_by_claim_id(claim_id)
-    if task is None:
-        raise HTTPException(status_code=404, detail=f"No pending or completed task for claim '{claim_id}'")
+    record = get_claim_record(claim_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"No claim on file with id '{claim_id}'")
 
-    if task.status == "completed":
-        response_bundle = make_bundle([task.claim_response], bundle_type="collection")
-        return fhir_response(wrap_bundle_in_parameters(response_bundle))
+    response_bundle = make_bundle([record.claim_response], bundle_type="collection")
+    return fhir_response(wrap_bundle_in_parameters(response_bundle))
 
-    response_bundle = make_bundle([build_task_resource(task)], bundle_type="collection")
-    return fhir_response(wrap_bundle_in_parameters(response_bundle), status_code=202)
+
+@router.post("/Subscription")
+async def create_subscription(request: Request):
+    """Registers a rest-hook Subscription for updates to a pended claim --
+    a simplified stand-in for the IG's PASSubscription profile (backed by
+    the R5 subscriptions-backport). Criteria matching here is an exact
+    'Claim?_id=<id>' string match rather than real FHIR search evaluation."""
+    body = await request.json()
+    try:
+        subscription = Subscription.parse_obj(body)
+    except Exception as exc:  # noqa: BLE001 - surface parse errors to the caller
+        raise HTTPException(status_code=400, detail=f"Invalid Subscription: {exc}") from exc
+
+    claim_id = register_subscription(subscription)
+    if claim_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Subscription.criteria must be of the form 'Claim?_id=<claim-id>'",
+        )
+
+    subscription.id = f"sub-{uuid.uuid4().hex[:8]}"
+    subscription.status = "active"
+    return fhir_response(subscription, status_code=201)

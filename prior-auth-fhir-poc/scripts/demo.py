@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 import httpx
 
@@ -37,7 +38,7 @@ def run_scenario(patient_id: str, procedure_code: str, note: str) -> None:
     resp = httpx.post(
         f"{PROVIDER_BASE_URL}/orders",
         json={"patient_id": patient_id, "procedure_code": procedure_code},
-        timeout=30.0,  # generous -- the async/pended scenario polls for a few seconds
+        timeout=10.0,
     )
     resp.raise_for_status()
     trace = resp.json()
@@ -63,22 +64,44 @@ def run_scenario(patient_id: str, procedure_code: str, note: str) -> None:
     for link_id, value in qr_items.items():
         print(f"     - {link_id}: {value}")
 
-    if trace.get("async"):
-        review = trace["async_review"]
-        print(
-            f"4. PAS submit -> payer returned a Task (still under review); "
-            f"polled Claim/$inquire {review['polls']}x over {review['waited_seconds']}s until resolved"
-        )
-        step = "5"
-    else:
-        step = "4"
-
     decision = trace["decision"]
-    print(f"{step}. PAS decision:")
+    print("4. PAS decision (returned immediately, whether final or pended):")
     print(f"     - outcome      : {decision['outcome']}")
     print(f"     - disposition  : {decision['disposition']}")
     print(f"     - preAuthRef   : {decision['preAuthRef']}")
+
+    if trace.get("async"):
+        claim_id = trace["claim_id"]
+        print(
+            "5. Pended -> registered a Subscription with the payer; waiting for its "
+            "rest-hook push to POST /pas-updates (not polling)..."
+        )
+        record = _wait_for_resolution(claim_id)
+        if record is None:
+            print(f"     - still pended after the wait window -- check GET /claims/{claim_id}")
+        else:
+            print("6. Webhook delivered -- this EHR's own claim record is now updated:")
+            print(f"     - disposition  : {record['decision']['disposition']}")
+
     print()
+
+
+def _wait_for_resolution(claim_id: str, timeout: float = 75.0) -> dict | None:
+    """Demo-only polling of the *provider's own* record -- standing in for
+    however a real EHR would notice its data changed (a UI refresh, a
+    background job reading its own database). This is not the async
+    mechanism itself: that's the payer's rest-hook push to POST
+    /pas-updates, which has already happened (or not) by the time this
+    checks; nothing here talks to the payer or blocks the original order."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        resp = httpx.get(f"{PROVIDER_BASE_URL}/claims/{claim_id}", timeout=5.0)
+        resp.raise_for_status()
+        record = resp.json()
+        if record["status"] == "resolved":
+            return record
+        time.sleep(0.5)
+    return None
 
 
 def main() -> int:

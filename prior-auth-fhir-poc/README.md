@@ -39,14 +39,16 @@ step runs on a **real CQL engine** (see below), not a mock:
   single source of truth for how each answer is computed.
 - PAS adjudication in [`payer/rules.py`](payer/rules.py) is still a
   small, explicit rule set standing in for a real payer's
-  utilization-management engine (adjudication isn't a CQL concern).
-  Claims it can decide immediately get a synchronous `ClaimResponse`;
-  claims needing peer-to-peer review (missing required documentation) go
-  through a real async `Task`/`$inquire` polling workflow
-  ([`payer/tasks.py`](payer/tasks.py)) -- simulated in-process (a fixed
-  delay, not a real review queue, not durable across restarts, no real
-  `Subscription`/webhook push), but a genuine async round trip, not a
-  fake status string.
+  utilization-management engine (adjudication isn't a CQL concern). Every
+  claim gets a synchronous `ClaimResponse` -- per the PAS IG's 15-second
+  synchronous-response requirement, even claims needing peer-to-peer review
+  (missing required documentation): those come back immediately too, just
+  flagged pended, and the client learns the final decision later via a
+  rest-hook `Subscription` push ([`payer/subscriptions.py`](payer/subscriptions.py),
+  [`provider/pas_client.py`](provider/pas_client.py)) rather than polling --
+  simulated in-process (a fixed delay, not a real review queue, not
+  durable across restarts), but a genuine async round trip, not a fake
+  status string and not a blocking poll loop.
 
 FHIR resources are modeled with [`fhir.resources`](https://pypi.org/project/fhir.resources/)
 (R4B module -- functionally equivalent to R4 for the resources used here;
@@ -94,8 +96,11 @@ provider/            mock EHR (port 8000)
   chart_data.py         patient chart fixtures (Condition/Procedure/Observation)
   crd_client.py          fires the CDS Hooks order-select hook
   dtr_client.py           fetches Questionnaire + Library, evaluates CQL via cql-engine
-  pas_client.py           builds the Claim Bundle, calls payer $submit, polls $inquire if async
-  main.py                /orders orchestrates the whole flow
+  pas_client.py           builds the Claim Bundle, calls payer $submit, registers a
+                            Subscription (never polls) if the response is pended
+  claim_records.py        this EHR's own record of each claim's current status
+  main.py                /orders orchestrates the whole flow; also hosts the
+                            POST /pas-updates rest-hook receiver + GET /claims/{id}
 
 payer/                mock payer (port 8001)
   pa_policy.py           which procedure codes require PA
@@ -104,8 +109,9 @@ payer/                mock payer (port 8001)
   crd.py                 CDS Hooks discovery + order-select service
   dtr.py                 hosts Questionnaires and Libraries
   rules.py               adjudication logic
-  tasks.py               in-memory async Task store (simulated peer-to-peer review queue)
-  pas.py                 Claim $submit + $inquire operations
+  subscriptions.py       in-memory claim-status + Subscription registry (simulated
+                            peer-to-peer review queue + rest-hook notification)
+  pas.py                 Claim $submit + $inquire + Subscription operations
   main.py
 
 cql-engine/           generic CQL evaluation microservice (Java, port 8082)
@@ -121,8 +127,12 @@ shared/
 The provider always calls the payer, and the payer's questionnaire logic
 always runs through the cql-engine sidecar, over real HTTP -- there's no
 in-process shortcut anywhere, so all three services genuinely exercise the
-wire format between them. Default base URLs: `PAYER_BASE_URL`
-(`http://localhost:8001`) and `CQL_ENGINE_BASE_URL` (`http://localhost:8082`).
+wire format between them. The payer also calls back into the provider
+(the rest-hook Subscription push described below), so the dependency isn't
+one-directional. Default base URLs: `PAYER_BASE_URL`
+(`http://localhost:8001`), `CQL_ENGINE_BASE_URL` (`http://localhost:8082`),
+and `PROVIDER_BASE_URL` (`http://localhost:8000`, used by the provider to
+tell the payer where to push pended-claim notifications).
 
 ### A note on `fhir.resources` + FastAPI
 
@@ -177,22 +187,22 @@ sequenceDiagram
 
         Provider->>Payer: POST /Claim/$submit<br/>Parameters{ Bundle[Claim, QuestionnaireResponse, ...] }
         Payer->>Payer: adjudicate(QuestionnaireResponse)<br/>approved / approved-expedited / denied / pended
+        Payer-->>Provider: 200 Parameters{ Bundle[ClaimResponse] }<br/>(always synchronous -- pended ones carry the PENDED_EXTENSION_URL flag)
 
         alt Immediate decision (approved / approved-expedited / denied)
-            Payer-->>Provider: 200 Parameters{ Bundle[ClaimResponse] }
+            Provider-->>Client: trace { decision, async: false }
         else Pended (missing required documentation)
-            Payer->>Payer: create async Task<br/>schedule background peer-to-peer review
-            Payer-->>Provider: 202 Parameters{ Bundle[Task] } (status: in-progress)
-            loop Poll until resolved
-                Provider->>Payer: POST /Claim/$inquire<br/>{ claimId }
-                Payer-->>Provider: 202 Parameters{ Bundle[Task] }, still in-progress
-            end
-            Note over Payer: background job finishes after a delay<br/>(simulated review, no update received -> denied)
-            Provider->>Payer: POST /Claim/$inquire<br/>{ claimId }
-            Payer-->>Provider: 200 Parameters{ Bundle[ClaimResponse] }, now resolved
-        end
+            Provider->>Provider: save claim as "pended" (provider/claim_records.py)
+            Provider->>Payer: POST /Subscription<br/>{ criteria: "Claim?_id=...", channel: { rest-hook, endpoint: provider:8000/pas-updates } }
+            Payer-->>Provider: 201 Subscription (status: active)
+            Provider-->>Client: trace { decision (pended), async: true, claim_id }
+            Note over Client,Provider: original call returns here -- nothing is blocked or polling
 
-        Provider-->>Client: trace { decision: outcome, disposition, preAuthRef, async, async_review }
+            Payer->>Payer: background job:<br/>wait ASYNC_REVIEW_DELAY_SECONDS, then finalize (simulated review, no update received -> denied)
+            Payer->>Provider: POST /pas-updates<br/>Parameters{ Bundle[ClaimResponse] } (rest-hook push)
+            Provider->>Provider: update claim record to "resolved" (provider/claim_records.py)
+            Note over Client: Client later calls GET /claims/{claim_id}<br/>to see the resolved decision
+        end
     end
 ```
 
@@ -228,34 +238,104 @@ Step by step:
    (+ `Patient`/`Coverage`) into a Bundle, wraps it in a `Parameters`
    resource, and POSTs it to the payer's `POST /Claim/$submit`.
 
-6. **Payer adjudicates** -- the payer runs the rules in `payer/rules.py`
-   against the answers (approved / approved-expedited / denied / pended).
-   If it can decide immediately, it returns a `ClaimResponse` wrapped in
-   `Parameters` (HTTP 200), same as before. If required documentation is
-   missing, it instead creates an in-memory `Task` (`payer/tasks.py`),
-   schedules a background "peer-to-peer review" job, and returns that
-   `Task` wrapped in `Parameters` (HTTP 202) -- signaling "still being
-   processed."
+6. **Payer adjudicates -- always synchronously** -- the payer runs the
+   rules in `payer/rules.py` against the answers (approved /
+   approved-expedited / denied / pended) and **always** returns a
+   `ClaimResponse` wrapped in `Parameters` (HTTP 200) within the same
+   request, per the Da Vinci PAS IG's 15-second synchronous-response
+   requirement -- there's no separate "still processing" resource or 202
+   status. If required documentation is missing, the `ClaimResponse` is
+   still returned immediately, just flagged as pended (see
+   `PENDED_EXTENSION_URL` in `shared/fhir_utils.py` -- a simplified stand-in
+   for the IG's item-level X12 review-action code) while a background
+   "peer-to-peer review" job is scheduled (`payer/subscriptions.py`).
 
-7. **Async resolution (only when pended)** -- `provider/pas_client.py`
-   sees it got a `Task`, not a `ClaimResponse`, and polls the payer's
-   `POST /Claim/$inquire` (with the claim id) every 0.5s. The payer's
-   background job resolves after a fixed delay (simulating review time,
-   `ASYNC_REVIEW_DELAY_SECONDS` in `payer/tasks.py`) to a final
-   `ClaimResponse` -- in this POC, always a denial explaining that no
-   updated documentation was received during the review window. Once
-   `$inquire` returns a `ClaimResponse` instead of a `Task`, polling stops.
+7. **Subscribe, don't poll (only when pended)** -- `provider/pas_client.py`
+   sees the `PENDED_EXTENSION_URL` flag, saves the claim as `"pended"`
+   (`provider/claim_records.py`), and registers a rest-hook `Subscription`
+   with the payer (`POST /Subscription`) whose `channel.endpoint` is this
+   provider's own `POST /pas-updates`. It then returns immediately --
+   **nothing blocks waiting for the review to finish.** `/orders`' response
+   already reflects the pended decision at this point.
 
 8. **Response** -- `/orders` returns a single JSON trace with every
    intermediate artifact: `order`, `crd_cards`, `pa_required`,
    `questionnaire`, `questionnaire_response`, `claim_response`, whether the
-   request went through the async path (`async`, `async_review`), and a
-   summarized `decision` (`outcome`, `disposition`, `preAuthRef`).
+   claim came back pended (`async`, `claim_id`), and a summarized
+   `decision` (`outcome`, `disposition`, `preAuthRef`) reflecting whatever
+   is known *right now* -- final or pended.
+
+9. **Async resolution, out of band (only when pended)** -- the payer's
+   background job resolves after a fixed delay (`ASYNC_REVIEW_DELAY_SECONDS`
+   in `payer/subscriptions.py`) to a final `ClaimResponse` -- in this POC,
+   always a denial explaining that no updated documentation was received
+   during the review window -- and POSTs it to the registered Subscription's
+   endpoint (`payer/pas.py`'s `_notify_subscriber`). The provider's
+   `POST /pas-updates` receives that push and updates the claim record to
+   `"resolved"` (`provider/claim_records.py`). This happens well after the
+   original `/orders` call already returned; a caller (or `GET
+   /claims/{claim_id}`) that wants the final answer checks back later, the
+   way a real EHR UI would re-read its own updated record. `Claim/$inquire`
+   still exists for an out-of-band check against the payer directly, but
+   per the IG isn't meant to be polled while waiting.
 
 So one call to `/orders` walks the entire CRD -> DTR -> PAS round trip
-against the real payer service -- transparently polling through an async
-review if one happens -- and hands back everything that happened along
-the way. `scripts/demo.py` shows this for all four demo patients.
+against the real payer service and returns immediately with whatever
+decision is available -- final or pended -- never blocking on a pended
+review. `scripts/demo.py` runs every scenario this way, and for the pended
+one also waits on the provider's own record to flip to `"resolved"` so you
+can see the webhook-delivered result.
+
+### The pended-claim async lifecycle, in detail
+
+Steps 6-9 above collapse into a single `alt` branch in the diagram at the
+top of this section. Zooming into just that branch: `/orders` returns as
+soon as the payer's `$submit` responds and the `Subscription` is
+registered -- the entire right-hand side of this diagram, from the
+background review onward, happens with no one waiting on it.
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant Provider as Provider (EHR)<br/>:8000
+    participant Payer as Payer<br/>:8001
+
+    Client->>Provider: POST /orders
+    Provider->>Payer: POST /Claim/$submit<br/>Parameters{ Bundle[Claim, QuestionnaireResponse, ...] }
+    Payer->>Payer: adjudicate() -> pended<br/>(missing required documentation)
+    Payer->>Payer: save_claim_response(claim_id, status="pended")
+    Payer->>Payer: background_tasks.add_task(_run_peer_to_peer_review)
+    Payer-->>Provider: 200 Parameters{ Bundle[ClaimResponse] }<br/>(disposition: Pended, PENDED_EXTENSION_URL: true)
+
+    Provider->>Provider: claim_records.save(claim_id, status="pended")
+    Provider->>Payer: POST /Subscription<br/>{ criteria: "Claim?_id=<id>",<br/>channel: rest-hook -> provider:8000/pas-updates }
+    Payer->>Payer: register_subscription(claim_id -> endpoint)
+    Payer-->>Provider: 201 Subscription (status: active)
+
+    Provider-->>Client: 200 trace { decision: Pended, async: true, claim_id }
+    note over Client,Payer: /orders has already returned here --<br/>nothing below this line is blocking it
+
+    par Client goes on to do other things
+        Note over Client: ...
+    and Payer's background job runs its delay
+        Note over Payer: asyncio.sleep(ASYNC_REVIEW_DELAY_SECONDS)
+    end
+
+    Payer->>Payer: _run_peer_to_peer_review finalizes:<br/>build denied ClaimResponse<br/>save_claim_response(claim_id, status="resolved")
+    Payer->>Provider: POST /pas-updates<br/>Parameters{ Bundle[ClaimResponse] }<br/>(rest-hook push, not a response to anything Provider called)
+    Provider->>Provider: claim_records.save(claim_id, status="resolved")
+    Provider-->>Payer: 200 { status: ok }
+
+    Note over Client: sometime later, Client checks back
+    Client->>Provider: GET /claims/{claim_id}
+    Provider-->>Client: { status: resolved,<br/>decision: { disposition: "Denied (after peer-to-peer review)" } }
+```
+
+The two `par` lanes above are the crux of the fix: the client and the
+payer's background job proceed independently after `/orders` returns --
+neither is waiting on the other. The only thing that later connects them
+is the payer-initiated `POST /pas-updates` push and the client's own choice
+to call `GET /claims/{claim_id}` whenever it wants to check.
 
 ### Example: the step 5 `Claim/$submit` payload
 
@@ -420,7 +500,9 @@ python3 scripts/demo.py
 
 Prints each stage (order -> CRD card -> DTR prepopulated answers, evaluated
 by the real CQL engine -> PAS decision) for all four patients -- including
-the async peer-to-peer review path -- plus a "no PA required" case.
+the pended patient, where `/orders` returns immediately and the script
+separately waits on the provider's own record to show the payer's later
+Subscription push landing -- plus a "no PA required" case.
 
 ### Drive it by hand
 
@@ -430,22 +512,33 @@ curl -s -X POST localhost:8000/orders \
   -d '{"patient_id": "patient-approved-conservative"}' | python3 -m json.tool
 ```
 
-To see the async path directly (rather than through the provider's transparent polling), submit
-`patient-pended-incomplete-docs` and watch `$submit` return a `Task` (HTTP 202), then poll
-`$inquire` yourself until it flips to a `ClaimResponse` (HTTP 200):
+Submit `patient-pended-incomplete-docs` and the call above still returns
+immediately -- `decision.disposition` will read "Pended for peer-to-peer
+review" and the trace will include `"async": true` and a `claim_id`. Check
+back on it later (after `ASYNC_REVIEW_DELAY_SECONDS`, 60s by default) via the
+provider's own record, which the payer's Subscription rest-hook push
+updates once its background review resolves:
 
 ```bash
-curl -s -X POST localhost:8001/Claim/\$inquire \
-  -H "Content-Type: application/json" \
-  -d '{"resourceType": "Parameters", "parameter": [{"name": "claimId", "valueString": "<claim-id from the $submit response>"}]}' \
-  | python3 -m json.tool
+curl -s localhost:8000/claims/<claim_id from the /orders response> | python3 -m json.tool
 ```
+
+To see the payer side of that async mechanism directly instead of through
+the provider: submit a Claim yourself with `curl -X POST
+localhost:8001/Claim/\$submit`, register a `Subscription` for it (`POST
+localhost:8001/Subscription`, `criteria: "Claim?_id=<claim-id>"`,
+`channel.endpoint` pointing at some receiver you control), and watch that
+endpoint receive the rest-hook POST a few seconds later. `Claim/$inquire`
+is also still available for an out-of-band check (`POST
+localhost:8001/Claim/\$inquire` with `{"claimId": "<claim-id>"}`) -- per the
+IG this is for looking up an old request, not for polling while waiting.
 
 Other useful endpoints:
 
 ```bash
 curl localhost:8000/patients                                  # list demo patient IDs
 curl localhost:8000/patients/patient-red-flag/chart            # inspect chart data
+curl localhost:8000/claims/<claim-id>                           # this EHR's current record for a claim
 curl localhost:8001/cds-services                               # CDS Hooks discovery
 curl localhost:8001/Questionnaire/lumbar-mri-pa                 # DTR questionnaire
 curl localhost:8001/Library/lumbar-mri-pa-cql                   # DTR CQL Library (base64 content)
@@ -490,7 +583,7 @@ production-ready.
 |---|---|---|
 | Auth | OAuth2/SMART Backend Services on every call | **None** -- plain unauthenticated HTTP |
 | Transport security | TLS/mTLS | **None** -- plain HTTP |
-| Async workflow | `Task`/`Subscription` for pended/long-running decisions | `Task`-based async **is implemented** (`payer/tasks.py`, `$inquire` polling) -- but it's an in-memory simulation with a fixed delay, no real review queue, no persistence across restarts, no `Subscription`/webhook push (polling only), and it always resolves to the same outcome regardless of what a real reviewer would decide |
+| Async workflow | Synchronous `ClaimResponse` (even pended) + `Subscription` push for eventual resolution | **Implemented the IG's actual shape** (`payer/pas.py`, `payer/subscriptions.py`, `provider/pas_client.py`'s `POST /Subscription` registration, `provider/main.py`'s `POST /pas-updates` rest-hook receiver) -- but it's an in-memory simulation with a fixed delay, no real review queue, no persistence across restarts, simplified exact-string `Subscription.criteria` matching instead of real FHIR search evaluation, and it always resolves to the same outcome regardless of what a real reviewer would decide |
 | Regulatory timing | 72h/7-day SLAs (CMS-0057-F) | Not modeled at all |
 | Profile conformance | Official PAS/CRD/DTR StructureDefinitions, Touchstone-tested | Bare FHIR resources, hand-built, never validated against the real IG artifacts |
 | Terminology | Real, governed value sets | Hardcoded SNOMED codes picked for narrative plausibility |
@@ -502,12 +595,16 @@ production-ready.
 What it does get genuinely right: the DTR step really executes CQL through
 a real CQL engine, wired via the actual `sdc-questionnaire-initialExpression`
 extension pointing at a real `Library` resource -- most "prior auth demos"
-hardcode the answers and skip this entirely. Pended claims really go
-through an async `Task`/`$inquire` round trip instead of a fake status
-string. The `$submit` wire format (`Parameters` wrapping a `Bundle`) and
-the CRD CDS Hooks card shape are directionally correct, and the
-three-service split (provider / payer / CQL engine) mirrors the real
-architectural separation between EHR, payer, and clinical-logic execution.
+hardcode the answers and skip this entirely. Pended claims really do go
+through the IG's actual async shape -- a synchronous pended `ClaimResponse`
+followed by a `Subscription` rest-hook push once review resolves -- instead
+of either a fake status string or (an earlier version of this POC) a
+Task/202/polling loop that isn't what the IG specifies and that would have
+kept the original caller blocked regardless. The `$submit` wire format
+(`Parameters` wrapping a `Bundle`) and the CRD CDS Hooks card shape are
+directionally correct, and the three-service split (provider / payer / CQL
+engine) mirrors the real architectural separation between EHR, payer, and
+clinical-logic execution.
 
 So: correct shape, missing everything around the shape. Treat this as an
 architecture/mechanism teaching tool, not a starting point for a real
@@ -518,13 +615,13 @@ payer or EHR integration without substantial additional work.
 - Add another policy entry to `payer/pa_policy.py` + a matching
   `Questionnaire`/`Library` pair (`payer/questionnaires.py`,
   `payer/cql_libraries.py`) to model a second procedure.
-- Swap the fixed-delay simulated review in `payer/tasks.py` for something
-  that can actually resolve differently -- e.g. a `POST` endpoint a human
-  reviewer calls to supply the missing answer and approve/deny for real,
-  instead of always denying after the delay.
-- Add a real `Subscription` (rest-hook/webhook) as an alternative to
-  polling `$inquire`, matching the PAS IG's other supported notification
-  mechanism.
+- Swap the fixed-delay simulated review in `payer/subscriptions.py` for
+  something that can actually resolve differently -- e.g. a `POST` endpoint
+  a human reviewer calls to supply the missing answer and approve/deny for
+  real, instead of always denying after the delay.
+- Replace `payer/subscriptions.py`'s exact-string `Subscription.criteria`
+  matching with real FHIR search evaluation, so subscriptions can express
+  richer criteria than "this one claim id."
 - Swap the rules-lite adjudication in `payer/rules.py` for a real
   utilization-management/medical-policy engine to move further toward IG
   conformance (DTR prepopulation already runs on a real CQL engine --
