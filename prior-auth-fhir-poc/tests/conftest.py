@@ -137,7 +137,12 @@ def services():
         stderr=subprocess.DEVNULL,
     )
 
-    provider_env = {**env, "PAYER_BASE_URL": PAYER_URL, "CQL_ENGINE_BASE_URL": CQL_ENGINE_URL}
+    provider_env = {
+        **env,
+        "PAYER_BASE_URL": PAYER_URL,
+        "CQL_ENGINE_BASE_URL": CQL_ENGINE_URL,
+        "PROVIDER_BASE_URL": PROVIDER_URL,
+    }
     provider_proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "provider.main:app", "--port", str(PROVIDER_PORT)],
         cwd=REPO_ROOT,

@@ -10,13 +10,16 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fhir.resources.R4B.parameters import Parameters
 from pydantic import BaseModel
 
+from provider import claim_records
 from provider.chart_data import CHARTS, get_chart
 from provider.crd_client import build_draft_service_request, fire_order_select
 from provider.dtr_client import build_questionnaire_response, fetch_questionnaire, prepopulate_answers
 from provider.pas_client import submit_pas
+from shared.fhir_utils import bundle_resources_of_type, unwrap_bundle_from_parameters
 
 app = FastAPI(title="Mock Provider (EHR)", version="0.1.0")
 
@@ -99,9 +102,16 @@ async def place_order(order: PlaceOrderRequest):
     questionnaire_response = build_questionnaire_response(questionnaire, order.patient_id, answers)
     trace["questionnaire_response"] = _to_dict(questionnaire_response)
 
-    # 4. PAS: submit Claim + QuestionnaireResponse Bundle to the payer.
-    claim_response = await submit_pas(chart, order.patient_id, service_request, questionnaire_response)
+    # 4. PAS: submit Claim + QuestionnaireResponse Bundle to the payer. If the payer can't
+    #    decide immediately, it comes back pended -- this returns right away rather than
+    #    blocking; the final decision (if any) arrives later via POST /pas-updates.
+    claim_response, async_info = await submit_pas(
+        chart, order.patient_id, service_request, questionnaire_response
+    )
     trace["claim_response"] = _to_dict(claim_response)
+    trace["async"] = async_info.get("pended", False)
+    if trace["async"]:
+        trace["claim_id"] = async_info["claim_id"]
     trace["decision"] = {
         "outcome": claim_response.outcome,
         "disposition": claim_response.disposition,
@@ -109,3 +119,43 @@ async def place_order(order: PlaceOrderRequest):
     }
 
     return trace
+
+
+@app.post("/pas-updates")
+async def receive_pas_update(request: Request):
+    """Rest-hook Subscription receiver: the payer POSTs here (see
+    payer/pas.py's `_notify_subscriber`) when a pended claim's peer-to-peer
+    review resolves. Updates this EHR's own claim record -- nothing in
+    `/orders` is waiting on this; it's a separate, later delivery."""
+    body = await request.json()
+    parameters = Parameters.parse_obj(body)
+    bundle = unwrap_bundle_from_parameters(parameters)
+    claim_responses = bundle_resources_of_type(bundle, "ClaimResponse")
+    if not claim_responses:
+        raise HTTPException(status_code=400, detail="Notification Bundle contained no ClaimResponse")
+
+    claim_response = claim_responses[0]
+    claim_id = (claim_response.request.reference or "").removeprefix("Claim/")
+    if not claim_id:
+        raise HTTPException(status_code=400, detail="ClaimResponse.request.reference missing or unexpected")
+
+    claim_records.save(claim_id, claim_response, status="resolved")
+    return {"status": "ok"}
+
+
+@app.get("/claims/{claim_id}")
+def get_claim(claim_id: str):
+    """What this EHR currently knows about a submitted claim -- 'pended'
+    until the payer's Subscription push above updates it to 'resolved'."""
+    record = claim_records.get(claim_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"Unknown claim '{claim_id}'")
+    return {
+        "claim_id": record.claim_id,
+        "status": record.status,
+        "decision": {
+            "outcome": record.claim_response.outcome,
+            "disposition": record.claim_response.disposition,
+            "preAuthRef": record.claim_response.preAuthRef,
+        },
+    }

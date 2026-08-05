@@ -128,6 +128,16 @@ def _build_charts() -> dict[str, PatientChart]:
         procedures=[_pt_procedure(pid, 1, weeks_ago=1)],
     )
 
+    pid = "patient-pended-incomplete-docs"
+    charts[pid] = PatientChart(
+        # No Condition on file at all -- the low back pain diagnosis itself hasn't been
+        # coded into the chart yet, so CQL can't compute symptom-duration-weeks (it comes
+        # back null, not 0), which is what makes this hit the "missing required
+        # documentation" -> pended branch in payer/rules.py.
+        patient=_patient(pid, "Nguyen", "Linh", "1982-01-30", "female"),
+        coverage=_coverage(pid, "MBR-1004"),
+    )
+
     return charts
 
 

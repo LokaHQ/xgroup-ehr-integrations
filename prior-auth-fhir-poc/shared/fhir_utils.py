@@ -17,6 +17,14 @@ from fhir.resources.R4B.parameters import Parameters, ParametersParameter
 
 FHIR_MEDIA_TYPE = "application/fhir+json"
 
+# Marks a ClaimResponse as not-yet-final. Per the Da Vinci PAS IG, a pended
+# decision still carries ClaimResponse.outcome = "complete" (the item-level
+# X12 review-action code is what actually signals "pending review" -- see
+# the IG's PractitionerRequestorPendingResponseExample). This extension is a
+# POC stand-in for that item-level signal, simple enough for both services
+# to check without modeling the real X12 review-action codesystem.
+PENDED_EXTENSION_URL = "http://prior-auth-fhir-poc.local/fhir/StructureDefinition/pended"
+
 
 def urn_uuid() -> str:
     return f"urn:uuid:{uuid.uuid4()}"
