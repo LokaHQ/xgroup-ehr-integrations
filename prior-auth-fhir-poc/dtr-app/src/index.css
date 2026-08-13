@@ -1,0 +1,12 @@
+body { font-family: -apple-system, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+h1, h2 { font-size: 1.25rem; }
+.banner { background: #eef3fb; border: 1px solid #cbd8ee; border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1rem; }
+.item { margin-bottom: 1rem; }
+.item label { display: block; font-weight: 600; margin-bottom: 0.25rem; }
+.item input[type=text], .item input[type=number] { width: 100%; padding: 0.4rem; box-sizing: border-box; }
+.prepop { color: #666; font-size: 0.85rem; margin-top: 0.15rem; }
+button { background: #1a56db; color: white; border: none; border-radius: 4px; padding: 0.6rem 1.2rem; font-size: 1rem; cursor: pointer; }
+button:hover { background: #1544ac; }
+button:disabled { background: #9db3e0; cursor: default; }
+pre { background: #f5f5f5; border-radius: 6px; padding: 1rem; overflow-x: auto; white-space: pre-wrap; }
+.error { color: #b00020; }

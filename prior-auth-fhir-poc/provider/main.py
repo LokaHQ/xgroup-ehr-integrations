@@ -17,7 +17,11 @@ from pydantic import BaseModel
 from provider import claim_records
 from provider.chart_data import CHARTS, get_chart
 from provider.crd_client import build_draft_service_request, fire_order_select
-from provider.dtr_client import build_questionnaire_response, fetch_questionnaire, prepopulate_answers
+from provider.dtr_client import (
+    build_questionnaire_response,
+    fetch_questionnaire_package,
+    prepopulate_answers,
+)
 from provider.pas_client import submit_pas
 from shared.fhir_utils import bundle_resources_of_type, unwrap_bundle_from_parameters
 
@@ -91,14 +95,18 @@ async def place_order(order: PlaceOrderRequest):
         return trace
 
     trace["pa_required"] = True
-    questionnaire_url = pa_card.extension["coverage-information"][0]["questionnaireUrl"]
+    questionnaire_canonical_url = pa_card.extension["coverage-information"][0]["questionnaireUrl"]
 
-    # 3. DTR: fetch the documentation Questionnaire and prepopulate it by evaluating
-    #    the payer's CQL Library (via the initialExpression extension) against the chart.
-    questionnaire = await fetch_questionnaire(questionnaire_url)
+    # 3. DTR: call Questionnaire/$questionnaire-package with the patient's Coverage and the
+    #    draft order as context, getting back the documentation Questionnaire plus every
+    #    Library it depends on in one round trip, then prepopulate it by evaluating that
+    #    CQL (via the initialExpression extension) against the chart.
+    questionnaire, libraries = await fetch_questionnaire_package(
+        chart.coverage, service_request, questionnaire_canonical_url
+    )
     trace["questionnaire"] = _to_dict(questionnaire)
 
-    answers = await prepopulate_answers(chart, questionnaire)
+    answers = await prepopulate_answers(chart, questionnaire, libraries)
     questionnaire_response = build_questionnaire_response(questionnaire, order.patient_id, answers)
     trace["questionnaire_response"] = _to_dict(questionnaire_response)
 

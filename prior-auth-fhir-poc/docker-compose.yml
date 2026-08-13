@@ -5,6 +5,18 @@ services:
       dockerfile: payer/Dockerfile
     ports:
       - "8001:8001"
+    environment:
+      CQL_ENGINE_BASE_URL: "http://cql-engine:8082"
+      PAYER_PUBLIC_BASE_URL: "http://localhost:8001"
+      DTR_APP_PUBLIC_BASE_URL: "http://localhost:8003"
+    depends_on:
+      - cql-engine
+
+  dtr-app:
+    build:
+      context: ./dtr-app
+    ports:
+      - "8003:80"
 
   cql-engine:
     build:

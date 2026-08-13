@@ -21,8 +21,11 @@ from fhir.resources.R4B.attachment import Attachment
 from fhir.resources.R4B.codeableconcept import CodeableConcept
 from fhir.resources.R4B.library import Library
 
+from payer.config import PAYER_PUBLIC_BASE_URL
+
 LUMBAR_MRI_PA_LIBRARY_ID = "lumbar-mri-pa-cql"
-LUMBAR_MRI_PA_LIBRARY_URL = f"http://payer.example.org/Library/{LUMBAR_MRI_PA_LIBRARY_ID}"
+LUMBAR_MRI_PA_LIBRARY_URL = f"{PAYER_PUBLIC_BASE_URL}/Library/{LUMBAR_MRI_PA_LIBRARY_ID}"
+LUMBAR_MRI_PA_LIBRARY_VERSION = "1.0.0"
 
 LUMBAR_MRI_PA_CQL = """\
 library LumbarMriPA version '1.0.0'
@@ -76,6 +79,7 @@ def build_lumbar_mri_pa_library() -> Library:
     return Library(
         id=LUMBAR_MRI_PA_LIBRARY_ID,
         url=LUMBAR_MRI_PA_LIBRARY_URL,
+        version=LUMBAR_MRI_PA_LIBRARY_VERSION,
         status="active",
         type=CodeableConcept(
             coding=[
@@ -94,6 +98,75 @@ def build_lumbar_mri_pa_library() -> Library:
     )
 
 
+BUSULFAN_PA_LIBRARY_ID = "busulfan-pa-cql"
+BUSULFAN_PA_LIBRARY_URL = f"{PAYER_PUBLIC_BASE_URL}/Library/{BUSULFAN_PA_LIBRARY_ID}"
+BUSULFAN_PA_LIBRARY_VERSION = "1.0.0"
+
+BUSULFAN_PA_CQL = """\
+library BusulfanPA version '1.0.0'
+
+using FHIR version '4.0.1'
+
+include FHIRHelpers version '4.0.1' called FHIRHelpers
+
+parameter "Evaluation Date" Date default Today()
+
+context Patient
+
+define "MyeloablativeConditioningCondition":
+  First([Condition] C where exists ( C.code.coding K where K.code = '91861009' ))
+
+define "confirmed-diagnosis":
+  not ("MyeloablativeConditioningCondition" is null)
+
+define "BaselineFEV1Observation":
+  First([Observation] O where exists ( O.code.coding K where K.code = '20150-9' ))
+
+define "baseline-fev1-percent":
+  case
+    when "BaselineFEV1Observation" is null then null
+    else "BaselineFEV1Observation".value as FHIR.integer
+  end
+
+// Modeled as a boolean adequate/not-adequate flag rather than a raw lab value + CQL
+// threshold comparison (unlike baseline-fev1-percent above) -- keeps this second
+// library's patterns limited to the boolean/integer casts already proven in
+// LumbarMriPA above, rather than introducing FHIRHelpers.ToQuantity unit conversion.
+define "HepaticFunctionObservation":
+  First([Observation] O where exists ( O.code.coding K where K.code = '1975-2' ))
+
+define "hepatic-function-adequate":
+  case
+    when "HepaticFunctionObservation" is null then false
+    else "HepaticFunctionObservation".value as FHIR.boolean
+  end
+"""
+
+
+def build_busulfan_pa_library() -> Library:
+    return Library(
+        id=BUSULFAN_PA_LIBRARY_ID,
+        url=BUSULFAN_PA_LIBRARY_URL,
+        version=BUSULFAN_PA_LIBRARY_VERSION,
+        status="active",
+        type=CodeableConcept(
+            coding=[
+                {
+                    "system": "http://terminology.hl7.org/CodeSystem/library-type",
+                    "code": "logic-library",
+                }
+            ]
+        ),
+        content=[
+            Attachment(
+                contentType="text/cql",
+                data=base64.b64encode(BUSULFAN_PA_CQL.encode("utf-8")).decode("ascii"),
+            )
+        ],
+    )
+
+
 LIBRARIES = {
     LUMBAR_MRI_PA_LIBRARY_ID: build_lumbar_mri_pa_library,
+    BUSULFAN_PA_LIBRARY_ID: build_busulfan_pa_library,
 }

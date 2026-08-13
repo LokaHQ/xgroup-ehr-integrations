@@ -10,9 +10,9 @@ Provider places an order
 CRD  (CDS Hooks order-select) -- payer returns a PA-required card
         |
         v
-DTR  (Documentation)          -- Questionnaire + CQL Library fetched,
-                                  evaluated by a real CQL engine against
-                                  the chart to prepopulate answers
+DTR  (Documentation)          -- Questionnaire + CQL Library fetched via
+                                  $questionnaire-package, evaluated by a
+                                  real CQL engine to prepopulate answers
         |
         v
 PAS  (Claim $submit)          -- Claim + QuestionnaireResponse Bundle submitted
@@ -29,14 +29,18 @@ step runs on a **real CQL engine** (see below), not a mock:
   couple of fields) rather than the full CRD IG extension.
 - DTR prepopulation is real: the payer hosts an actual CQL `Library`
   ([`payer/cql_libraries.py`](payer/cql_libraries.py)) linked from the
-  Questionnaire via the SDC `initialExpression` extension
-  ([`payer/questionnaires.py`](payer/questionnaires.py)). The provider
-  ([`provider/dtr_client.py`](provider/dtr_client.py)) resolves that
-  extension, fetches the Library, and evaluates its CQL against the
-  patient's chart using [`cql-engine/`](cql-engine/) -- a Java sidecar
-  built on `cqframework`'s CQL-to-ELM translator and `cql-engine`
-  evaluator. No Python re-implements the measures; the CQL text is the
-  single source of truth for how each answer is computed.
+  Questionnaire via both a top-level `cqf-library` extension and each
+  item's SDC `initialExpression` extension
+  ([`payer/questionnaires.py`](payer/questionnaires.py)), served together
+  via the Da Vinci DTR IG's `Questionnaire/$questionnaire-package`
+  operation ([`payer/dtr.py`](payer/dtr.py)). The provider
+  ([`provider/dtr_client.py`](provider/dtr_client.py)) calls that
+  operation, resolves each item's `initialExpression` against the Library
+  CQL text it got back, and evaluates it against the patient's chart using
+  [`cql-engine/`](cql-engine/) -- a Java sidecar built on `cqframework`'s
+  CQL-to-ELM translator and `cql-engine` evaluator. No Python
+  re-implements the measures; the CQL text is the single source of truth
+  for how each answer is computed.
 - PAS adjudication in [`payer/rules.py`](payer/rules.py) is still a
   small, explicit rule set standing in for a real payer's
   utilization-management engine (adjudication isn't a CQL concern). Every
@@ -95,7 +99,7 @@ as the calendar advances.
 provider/            mock EHR (port 8000)
   chart_data.py         patient chart fixtures (Condition/Procedure/Observation)
   crd_client.py          fires the CDS Hooks order-select hook
-  dtr_client.py           fetches Questionnaire + Library, evaluates CQL via cql-engine
+  dtr_client.py           calls Questionnaire/$questionnaire-package, evaluates CQL via cql-engine
   pas_client.py           builds the Claim Bundle, calls payer $submit, registers a
                             Subscription (never polls) if the response is pended
   claim_records.py        this EHR's own record of each claim's current status
@@ -103,16 +107,24 @@ provider/            mock EHR (port 8000)
                             POST /pas-updates rest-hook receiver + GET /claims/{id}
 
 payer/                mock payer (port 8001)
-  pa_policy.py           which procedure codes require PA
+  pa_policy.py           which procedure/drug codes require PA
   questionnaires.py      DTR Questionnaire definitions (with initialExpression extensions)
   cql_libraries.py       DTR CQL Library content (the actual clinical logic)
-  crd.py                 CDS Hooks discovery + order-select service
-  dtr.py                 hosts Questionnaires and Libraries
-  rules.py               adjudication logic
+  crd.py                 CDS Hooks discovery + order-select/order-sign/patient-view services
+  dtr.py                 Questionnaire/$questionnaire-package operation (Da Vinci DTR IG)
+  smart_fhir.py          mock SMART-on-FHIR server + launch support for dtr-app/
+  rules.py               adjudication logic (dispatches per-questionnaire)
   subscriptions.py       in-memory claim-status + Subscription registry (simulated
                             peer-to-peer review queue + rest-hook notification)
   pas.py                 Claim $submit + $inquire + Subscription operations
   main.py
+
+dtr-app/              real, launchable DTR SMART app -- its own container (React +
+                        Vite, built and served via nginx, port 8003). Does the EHR
+                        launch + OAuth2 code exchange against payer/smart_fhir.py,
+                        calls Questionnaire/$questionnaire-package, evaluates CQL
+                        (proxied through the payer to cql-engine), renders the form,
+                        and submits Claim/$submit -- see dtr-app/src/.
 
 cql-engine/           generic CQL evaluation microservice (Java, port 8082)
   translates CQL -> ELM and evaluates it against a FHIR Bundle supplied
@@ -132,7 +144,11 @@ wire format between them. The payer also calls back into the provider
 one-directional. Default base URLs: `PAYER_BASE_URL`
 (`http://localhost:8001`), `CQL_ENGINE_BASE_URL` (`http://localhost:8082`),
 and `PROVIDER_BASE_URL` (`http://localhost:8000`, used by the provider to
-tell the payer where to push pended-claim notifications).
+tell the payer where to push pended-claim notifications). The DTR SMART app
+(`dtr-app/`, port 8003) is a separate container the payer only knows about
+via `DTR_APP_PUBLIC_BASE_URL` (`http://localhost:8003`), used solely to build
+the CRD card's `type: "smart"` link -- the app itself talks directly to the
+payer at runtime (browser-side), not through any build-time coupling.
 
 ### A note on `fhir.resources` + FastAPI
 
@@ -172,13 +188,10 @@ sequenceDiagram
     alt No PA required (no policy match)
         Provider-->>Client: trace { pa_required: false }
     else PA required
-        Provider->>Payer: GET /Questionnaire/{id}
-        Payer-->>Provider: Questionnaire (items carry initialExpression extensions)
+        Provider->>Payer: POST /Questionnaire/$questionnaire-package<br/>Parameters{ coverage, order, questionnaire: canonical url }
+        Payer-->>Provider: Parameters{ packagebundle: Bundle[Questionnaire, QuestionnaireResponse(draft), Library...] }
 
-        Provider->>Provider: resolve initialExpression -><br/>Library canonical reference + CQL expression name
-        Provider->>Payer: GET /Library/{id}
-        Payer-->>Provider: Library (base64-encoded CQL text)
-
+        Provider->>Provider: resolve each item's initialExpression -><br/>Library canonical url + CQL expression name (Library CQL already in hand)
         Provider->>CQL: POST /evaluate<br/>{ library: cql text, parameters: { Evaluation Date }, patientBundle: chart }
         CQL->>CQL: translate CQL -> ELM<br/>evaluate against patientBundle
         CQL-->>Provider: { results: { symptom-duration-weeks, conservative-treatment-weeks, red-flag-symptoms } }
@@ -222,14 +235,21 @@ Step by step:
    comes back and the flow **stops here** -- `pa_required: false`, order
    can proceed with no PA needed.
 
-4. **DTR** -- if a card says PA is required, the provider fetches the
-   `Questionnaire` from the payer (`GET /Questionnaire/lumbar-mri-pa`).
-   Each auto-populatable item carries an SDC `initialExpression` extension
+4. **DTR** -- if a card says PA is required, the provider calls the payer's
+   `Questionnaire/$questionnaire-package` operation (Da Vinci DTR IG) with
+   the patient's `Coverage`, the draft `ServiceRequest`, and the canonical
+   Questionnaire url the CRD card handed back, all wrapped in a `Parameters`
+   resource (`payer/dtr.py`). One call returns a single collection `Bundle`
+   containing the `Questionnaire`, a draft `QuestionnaireResponse`, and
+   every `Library` it depends on (found via the Questionnaire's top-level
+   `cqf-library` extension) -- replacing what used to be two separate
+   `GET /Questionnaire/{id}` + `GET /Library/{id}` reads. Each
+   auto-populatable item still carries an SDC `initialExpression` extension
    naming a CQL `define` and a `Library` canonical reference
-   (`provider/dtr_client.py`). The provider fetches that `Library`
-   (`GET /Library/lumbar-mri-pa-cql`), decodes its base64 CQL text, and
-   POSTs it -- along with the patient's `Condition`/`Procedure`/`Observation`
-   history as a FHIR Bundle -- to the `cql-engine` sidecar's `POST /evaluate`.
+   (`provider/dtr_client.py`); the provider resolves that against the
+   Library CQL text already in the bundle (base64-decoded), and POSTs it --
+   along with the patient's `Condition`/`Procedure`/`Observation` history as
+   a FHIR Bundle -- to the `cql-engine` sidecar's `POST /evaluate`.
    `cql-engine` translates the CQL to ELM and evaluates it for real (symptom
    duration, weeks of PT, red-flag findings), returning the computed values
    used to build the `QuestionnaireResponse`.
@@ -472,7 +492,8 @@ container regardless of your host JDK.
 docker compose up --build
 ```
 
-Payer on `:8001`, `cql-engine` on `:8082`, provider on `:8000`.
+Payer on `:8001`, `cql-engine` on `:8082`, provider on `:8000`, DTR SMART app
+(`dtr-app/`) on `:8003`.
 
 ### Option 2: Locally
 
@@ -540,9 +561,24 @@ curl localhost:8000/patients                                  # list demo patien
 curl localhost:8000/patients/patient-red-flag/chart            # inspect chart data
 curl localhost:8000/claims/<claim-id>                           # this EHR's current record for a claim
 curl localhost:8001/cds-services                               # CDS Hooks discovery
-curl localhost:8001/Questionnaire/lumbar-mri-pa                 # DTR questionnaire
-curl localhost:8001/Library/lumbar-mri-pa-cql                   # DTR CQL Library (base64 content)
 curl localhost:8082/health                                      # cql-engine health check
+```
+
+`Questionnaire/$questionnaire-package` (the DTR operation) needs a `Coverage` + `order` in its
+request body, so it's not a bare GET -- try it with:
+
+```bash
+curl -X POST localhost:8001/Questionnaire/\$questionnaire-package \
+  -H "Content-Type: application/fhir+json" \
+  -d '{
+    "resourceType": "Parameters",
+    "parameter": [
+      {"name": "coverage", "resource": {"resourceType": "Coverage", "id": "coverage-demo", "status": "active", "beneficiary": {"reference": "Patient/patient-red-flag"}}},
+      {"name": "order", "resource": {"resourceType": "ServiceRequest", "id": "sr-demo", "status": "draft", "intent": "order", "code": {"coding": [{"system": "http://www.ama-assn.org/go/cpt", "code": "72148"}]}, "subject": {"reference": "Patient/patient-red-flag"}}},
+      {"name": "questionnaire", "valueCanonical": "http://localhost:8001/Questionnaire/lumbar-mri-pa"}
+    ]
+  }'
+# -> Parameters{ packagebundle: Bundle[Questionnaire, QuestionnaireResponse(draft), Library] }
 ```
 
 `cql-engine/` also has its own standalone acceptance test (translates + evaluates the real
@@ -561,6 +597,70 @@ already exist -- requires JDK 17+ findable via `/usr/libexec/java_home -v 17+`,
 `brew --prefix openjdk`, or plain `java` on PATH) and runs the full flow for
 each scenario -- a real integration test of the HTTP + CQL evaluation
 contract between services, not mocks.
+
+## Testing with the public CDS Hooks sandbox
+
+The payer's CRD service (`payer/crd.py`), mock SMART-on-FHIR server
+(`payer/smart_fhir.py`), and the DTR SMART app (`dtr-app/`, its own React
+container) are real enough to plug into the community-run
+[CDS Hooks sandbox](https://sandbox.cds-hooks.org/) -- no code on your end,
+just the payer (`:8001`) and dtr-app (`:8003`) containers running and
+reachable (Docker Compose or locally, see above).
+
+### One-time setup
+
+1. Open <https://sandbox.cds-hooks.org/>.
+2. Gear icon (top right) -> **Add CDS Services** -> enter
+   `http://localhost:8001/cds-services` -> **Save**. This registers all three
+   of the payer's CDS services (`order-select`, `order-sign`, `patient-view`)
+   at once -- discovery returns all three from one call.
+3. Gear icon -> **Change FHIR Server** -> enter `http://localhost:8001/fhir`
+   -> **Next**. This is required for the "Start DTR documentation" link to
+   actually launch (it stays disabled, "Cannot launch SMART link without a
+   SMART-enabled FHIR server", against the sandbox's own default FHIR
+   server) -- see `payer/smart_fhir.py`'s module docstring for why.
+
+The payer only knows two demo patients (`payer/smart_patient_data.py`), and
+which one you need depends on the view:
+
+| Patient (gear icon -> **Change Patient**) | ID | Scenario |
+|---|---|---|
+| Daniel X Adams *(sandbox default)* | `smart-1288992` | Lumbar MRI (imaging) |
+| Maria Reyes | `smart-2288992` | Busulfan (medication) |
+
+### Patient View
+
+No input needed -- the `patient-view` hook fires as soon as the tab loads.
+With either demo patient selected you'll see an info card: **"Coverage on
+file with Acme Payer."**
+
+### PAMA Imaging (imaging order, `order-select`)
+
+Works with the default patient (Daniel X Adams). In **Search orders**, type
+`MRI lumbar without` and select *"Magnetic resonance (eg, proton) imaging,
+spinal canal and contents, lumbar; without contrast material"* (CPT `72148`
+-- the only imaging code `payer/pa_policy.py` knows about). A card appears
+immediately: **"Prior authorization required: MRI lumbar spine without
+contrast."** Click **Start DTR documentation** to launch the real SMART app --
+it prepopulates `symptom-duration-weeks: 2`, `conservative-treatment-weeks: 0`,
+`red-flag-symptoms: true` from the real CQL engine, and submitting produces
+**Approved (expedited)**.
+
+### Rx View / Rx Sign (medication order, `order-select` / `order-sign`)
+
+Switch the patient to **Maria Reyes** first (`smart-2288992`) -- the Busulfan
+chart data is keyed to her, not the default patient. In **Medication**, type
+`busulfan` and select *"Busulfan 2 MG Oral Tablet"* (RxNorm `197422` -- the
+only medication code `payer/pa_policy.py` knows about). A card appears: **"Prior
+authorization required: Busulfan 2 MG Oral Tablet."** On the **Rx Sign** tab
+the same medication carries over from Rx View; click **Sign Order** to fire
+`order-sign` and see the same card again. Click **Start DTR documentation** to
+launch the SMART app -- it prepopulates `confirmed-diagnosis: true`,
+`baseline-fev1-percent: 82`, `hepatic-function-adequate: true`, and submitting
+produces **Approved**.
+
+Searching for any other order/medication won't produce a card -- only the two
+codes above are in the policy table.
 
 ## How close is this to production?
 
@@ -643,13 +743,11 @@ sequenceDiagram
     alt No PA required (no policy match)
         Provider-->>Client: trace { pa_required: false }
     else PA required
-        Provider->>Payer: GET /Questionnaire/{id}
-        Payer-->>Provider: Questionnaire (initialExpression extensions)
-        Provider->>Payer: GET /Library/{id}
-        Payer-->>Provider: Library (base64-encoded CQL text)
+        Provider->>Payer: POST /Questionnaire/$questionnaire-package<br/>Parameters{ coverage, order, questionnaire: canonical url }
+        Payer-->>Provider: Parameters{ packagebundle: Bundle[Questionnaire, QuestionnaireResponse(draft), Library...] }
         Provider->>CQL: POST /evaluate<br/>{ library, parameters, patientBundle }
         CQL-->>Provider: { symptom-duration-weeks, ... }
-        Note over Provider,CQL: HealthLake's real Questionnaire/$questionnaire-package operation<br/>collapses payer/dtr.py, payer/questionnaires.py, and payer/cql_libraries.py's<br/>SERVING role into one call: Coverage + order in, Questionnaire + Library<br/>(raw CQL text) + expanded ValueSets out. It does NOT run the CQL itself --<br/>its required IAM actions (ReadResource, SearchWithPost) and SMART scopes<br/>are read/search-only, and its own docs describe finding an ALREADY-EXISTING<br/>QuestionnaireResponse (a dedicated search-by based-on/patient/questionnaire),<br/>not computing one. Something still has to evaluate the CQL and write that<br/>QuestionnaireResponse back -- the cql-engine sidecar's job doesn't go away.
+        Note over Provider,CQL: This POC's payer/dtr.py already implements this operation itself (this<br/>session's change) -- HealthLake's real Questionnaire/$questionnaire-package<br/>is a closer match to the IG than the POC's, not a new capability: it also<br/>expands external ValueSets with &lt;40 entries (this POC has none to expand)<br/>and, per its own docs, will include an ALREADY-PERSISTED QuestionnaireResponse<br/>if one exists in the data store (a search this POC's draft-response-only<br/>implementation doesn't do). Neither implementation runs the CQL itself --<br/>HealthLake's required IAM actions/SMART scopes are read/search-only -- so<br/>something still has to evaluate it and write the result back; that's still<br/>the cql-engine sidecar's job in both cases.
         Provider->>Provider: build QuestionnaireResponse from results
 
         Provider->>Payer: POST /Claim/$submit<br/>Parameters{ Bundle[Claim, QuestionnaireResponse, ...] }
@@ -675,7 +773,7 @@ sequenceDiagram
 | Step | What HealthLake genuinely replaces | What's still yours to build |
 |---|---|---|
 | CRD | The FHIR data store the coverage-check hook queries (`Patient`, `Coverage`, claims history) | The CDS Hooks server itself (Lambda + API Gateway in AWS's own reference architecture), the coverage-requirement rules, the card content -- all of `payer/crd.py`, `payer/pa_policy.py` |
-| DTR | `Questionnaire/$questionnaire-package` -- fetches and bundles the `Questionnaire` + `Library` (raw CQL text) + expanded `ValueSet`s in one call, and will include an already-computed `QuestionnaireResponse` if one exists in the data store. Replaces the *serving* role of `payer/dtr.py`, `payer/questionnaires.py`, `payer/cql_libraries.py` | Running the CQL itself: its required IAM actions/SMART scopes are read/search-only (no write scope for `QuestionnaireResponse`), and it documents *finding* an existing response, not computing one -- the `cql-engine` sidecar's job (or an equivalent DTR SMART app) still has to exist somewhere and write the result back |
+| DTR | Little beyond what `payer/dtr.py` already implements (this session's change): both fetch and bundle the `Questionnaire` + `Library` (raw CQL text) in one call. HealthLake additionally expands external `ValueSet`s with <40 entries (this POC has none), and will include an already-*persisted* `QuestionnaireResponse` if one exists in the data store, which `payer/dtr.py` doesn't search for -- it only returns a fresh draft | Running the CQL itself: its required IAM actions/SMART scopes are read/search-only (no write scope for `QuestionnaireResponse`), and it documents *finding* an existing response, not computing one -- the `cql-engine` sidecar's job (or an equivalent DTR SMART app) still has to exist somewhere and write the result back, exactly as it does in this POC |
 | PAS | `Claim/$submit` and `Claim/$inquire` -- real IG-conformant operations, request validation against PAS profiles, resource persistence/versioning, idempotency (`412` on duplicate submission) | The adjudication decision itself (`payer/rules.py`), and -- notably -- the Subscription/webhook push this POC just added, since HealthLake's own documented PAS workflow is submit-then-poll, the exact pattern the IG's own spec text (and this POC, after this session's fix) argues against |
 
 Net: HealthLake is a genuinely real, current (GA as of this writing) option for
