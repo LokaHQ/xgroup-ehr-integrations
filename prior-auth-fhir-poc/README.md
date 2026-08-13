@@ -610,6 +610,82 @@ So: correct shape, missing everything around the shape. Treat this as an
 architecture/mechanism teaching tool, not a starting point for a real
 payer or EHR integration without substantial additional work.
 
+## Mapping this POC onto AWS HealthLake
+
+AWS [announced native CMS-0057-F support in HealthLake in May
+2026](https://aws.amazon.com/about-aws/whats-new/2026/05/aws-healthlake-cms-cms-0057-f/):
+a dedicated Prior Authorization API implementing **CRD 2.1.0, DTR 2.1.0, and
+PAS 2.1.0** as real, callable operations. The annotations below are grounded
+directly in the [HealthLake developer
+guide](https://docs.aws.amazon.com/healthlake/latest/devguide/what-is.html)'s
+actual operation reference pages (`$submit`, `$inquire`,
+`$questionnaire-package`) and an AWS reference-architecture blog post for
+CRD/CDS Hooks -- not just the feature announcement -- so the "replaces" vs
+"still your problem" split below reflects what those pages document, not
+marketing copy. Same diagram as above, annotated with where each step would
+land if the payer side of this POC (`payer/`) ran on HealthLake instead:
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant Provider as Provider (EHR)<br/>:8000
+    participant Payer as Payer<br/>:8001
+    participant CQL as cql-engine<br/>:8082
+
+    Client->>Provider: POST /orders<br/>{patient_id, procedure_code}
+    Provider->>Provider: look up chart<br/>build draft ServiceRequest
+
+    Provider->>Payer: POST /cds-services/crd-order-select<br/>(CDS Hooks, draftOrders Bundle)
+    Note over Provider,Payer: HealthLake does NOT host this hook itself. AWS's own CRD/CDS-Hooks<br/>reference architecture runs the hook as a separate Lambda + API Gateway<br/>service that *queries* HealthLake for Patient/Coverage/claims history and<br/>runs the coverage-requirement CQL rules itself -- HealthLake is the FHIR<br/>data store here, payer/crd.py's job doesn't disappear, it moves to Lambda.
+    Payer->>Payer: look up procedure code<br/>in PA policy table
+    Payer-->>Provider: CDS Hooks response (cards)
+
+    alt No PA required (no policy match)
+        Provider-->>Client: trace { pa_required: false }
+    else PA required
+        Provider->>Payer: GET /Questionnaire/{id}
+        Payer-->>Provider: Questionnaire (initialExpression extensions)
+        Provider->>Payer: GET /Library/{id}
+        Payer-->>Provider: Library (base64-encoded CQL text)
+        Provider->>CQL: POST /evaluate<br/>{ library, parameters, patientBundle }
+        CQL-->>Provider: { symptom-duration-weeks, ... }
+        Note over Provider,CQL: HealthLake's real Questionnaire/$questionnaire-package operation<br/>collapses payer/dtr.py, payer/questionnaires.py, and payer/cql_libraries.py's<br/>SERVING role into one call: Coverage + order in, Questionnaire + Library<br/>(raw CQL text) + expanded ValueSets out. It does NOT run the CQL itself --<br/>its required IAM actions (ReadResource, SearchWithPost) and SMART scopes<br/>are read/search-only, and its own docs describe finding an ALREADY-EXISTING<br/>QuestionnaireResponse (a dedicated search-by based-on/patient/questionnaire),<br/>not computing one. Something still has to evaluate the CQL and write that<br/>QuestionnaireResponse back -- the cql-engine sidecar's job doesn't go away.
+        Provider->>Provider: build QuestionnaireResponse from results
+
+        Provider->>Payer: POST /Claim/$submit<br/>Parameters{ Bundle[Claim, QuestionnaireResponse, ...] }
+        Note over Payer: HealthLake's real Claim/$submit implements this exact IG operation --<br/>but per its own docs it ALWAYS returns outcome="queued" (every submission<br/>is deferred, never an immediate approve/deny in the same call), unlike<br/>payer/rules.py here, which decides immediately whenever it genuinely can.<br/>The medical-necessity decision logic itself (payer/rules.py) is still<br/>entirely yours to build -- HealthLake stores and routes the Claim, it<br/>doesn't adjudicate it.
+        Payer->>Payer: adjudicate(QuestionnaireResponse)
+        Payer-->>Provider: 200 Parameters{ Bundle[ClaimResponse] }
+
+        alt Immediate decision
+            Provider-->>Client: trace { decision, async: false }
+        else Pended
+            Provider->>Payer: POST /Subscription (rest-hook)
+            Payer-->>Provider: 201 Subscription
+            Provider-->>Client: trace { pended, claim_id }
+            Note over Client,Provider: nothing blocked or polling here
+            Payer->>Payer: background review (simulated)
+            Payer->>Provider: POST /pas-updates (rest-hook push)
+            Note over Payer,Provider: This is exactly the gap this POC's fix closed earlier this session --<br/>and it's still a gap on HealthLake as documented: HealthLake's own<br/>Claim/$inquire reference describes only a polling workflow ("submit -&gt;<br/>poll $inquire -&gt; poll $inquire..."), with no FHIR Subscription/webhook<br/>push documented for PAS. A production build on HealthLake would need to<br/>add this push layer itself -- via EventBridge on resource changes, say --<br/>exactly like provider/pas_client.py and payer/pas.py do here.
+            Provider->>Provider: update claim record to "resolved"
+        end
+    end
+```
+
+| Step | What HealthLake genuinely replaces | What's still yours to build |
+|---|---|---|
+| CRD | The FHIR data store the coverage-check hook queries (`Patient`, `Coverage`, claims history) | The CDS Hooks server itself (Lambda + API Gateway in AWS's own reference architecture), the coverage-requirement rules, the card content -- all of `payer/crd.py`, `payer/pa_policy.py` |
+| DTR | `Questionnaire/$questionnaire-package` -- fetches and bundles the `Questionnaire` + `Library` (raw CQL text) + expanded `ValueSet`s in one call, and will include an already-computed `QuestionnaireResponse` if one exists in the data store. Replaces the *serving* role of `payer/dtr.py`, `payer/questionnaires.py`, `payer/cql_libraries.py` | Running the CQL itself: its required IAM actions/SMART scopes are read/search-only (no write scope for `QuestionnaireResponse`), and it documents *finding* an existing response, not computing one -- the `cql-engine` sidecar's job (or an equivalent DTR SMART app) still has to exist somewhere and write the result back |
+| PAS | `Claim/$submit` and `Claim/$inquire` -- real IG-conformant operations, request validation against PAS profiles, resource persistence/versioning, idempotency (`412` on duplicate submission) | The adjudication decision itself (`payer/rules.py`), and -- notably -- the Subscription/webhook push this POC just added, since HealthLake's own documented PAS workflow is submit-then-poll, the exact pattern the IG's own spec text (and this POC, after this session's fix) argues against |
+
+Net: HealthLake is a genuinely real, current (GA as of this writing) option for
+the *data-store-and-transport* layer of this same architecture -- it would let
+`payer/main.py` mostly disappear -- but it does not replace `payer/rules.py`'s
+adjudication logic, `payer/crd.py`'s coverage rules, or (per its own docs) the
+async-notification gap this session's fix addressed. Verify all of this
+against HealthLake's current docs before treating it as a checklist --
+managed-service capabilities change faster than any POC's README can track.
+
 ## Extending this POC
 
 - Add another policy entry to `payer/pa_policy.py` + a matching
