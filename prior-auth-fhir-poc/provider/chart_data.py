@@ -24,6 +24,9 @@ from fhir.resources.R4B.observation import Observation
 from fhir.resources.R4B.patient import Patient
 from fhir.resources.R4B.procedure import Procedure
 
+from shared import healthlake_client
+from shared.healthlake_config import DATA_BACKEND
+
 ANCHOR_DATE = date(2026, 8, 1)
 
 
@@ -143,6 +146,31 @@ def _build_charts() -> dict[str, PatientChart]:
 
 CHARTS: dict[str, PatientChart] = _build_charts()
 
+# This POC's own fixed roster of demo patient ids -- needed regardless of DATA_BACKEND,
+# since a real HealthLake datastore may hold many other, unrelated patients (this project's
+# shared dev datastore already does: pre-loaded Synthea synthetic data). GET /patients should
+# only ever list *this* POC's demo patients, not everything in the store.
+KNOWN_PATIENT_IDS: list[str] = list(CHARTS.keys())
 
-def get_chart(patient_id: str) -> PatientChart | None:
+
+async def _get_chart_from_healthlake(patient_id: str) -> PatientChart | None:
+    patient = await healthlake_client.read("Patient", patient_id)
+    if patient is None:
+        return None
+    coverages = await healthlake_client.search_all("Coverage", {"beneficiary": f"Patient/{patient_id}"})
+    conditions = await healthlake_client.search_all("Condition", {"subject": f"Patient/{patient_id}"})
+    procedures = await healthlake_client.search_all("Procedure", {"subject": f"Patient/{patient_id}"})
+    observations = await healthlake_client.search_all("Observation", {"subject": f"Patient/{patient_id}"})
+    return PatientChart(
+        patient=Patient.parse_obj(patient),
+        coverage=Coverage.parse_obj(coverages[0]),
+        conditions=[Condition.parse_obj(c) for c in conditions],
+        procedures=[Procedure.parse_obj(p) for p in procedures],
+        observations=[Observation.parse_obj(o) for o in observations],
+    )
+
+
+async def get_chart(patient_id: str) -> PatientChart | None:
+    if DATA_BACKEND == "healthlake":
+        return await _get_chart_from_healthlake(patient_id)
     return CHARTS.get(patient_id)

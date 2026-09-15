@@ -37,6 +37,7 @@ replicas.
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlencode
@@ -48,7 +49,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from payer.config import CQL_ENGINE_BASE_URL, PAYER_PUBLIC_BASE_URL
 from payer.pa_policy import lookup_policy_by_questionnaire_id
 from payer.questionnaires import QUESTIONNAIRE_CANONICAL_URLS
-from payer.smart_patient_data import LUMBAR_MRI_PATIENT_ID, PATIENTS, get_chart
+from payer.smart_patient_data import ALL_KNOWN_PATIENT_IDS, LUMBAR_MRI_PATIENT_ID, get_chart
 from shared.fhir_utils import fhir_response, make_bundle
 
 router = APIRouter()
@@ -191,44 +192,53 @@ async def token(request: Request):
 
 
 @router.get("/fhir/Patient/{patient_id}")
-def read_patient(patient_id: str):
-    chart = get_chart(patient_id)
+async def read_patient(patient_id: str):
+    chart = await get_chart(patient_id)
     if chart is None:
         raise HTTPException(status_code=404, detail=f"Unknown patient '{patient_id}'")
     return fhir_response(chart.patient)
 
 
 @router.get("/fhir/Patient")
-def search_patient(patient: str | None = None):
-    """No `patient` param means the caller just wants to confirm this looks like a
-    working FHIR server (e.g. the CDS Hooks sandbox's own "Change FHIR Server" check,
-    which GETs /Patient with no filter) -- return every known demo patient in that case."""
-    chart = get_chart(patient) if patient else None
-    patients = [chart.patient] if chart else [c.patient for c in PATIENTS.values()]
+async def search_patient(patient: str | None = None):
+    """No `patient` param means the caller wants every known demo patient -- either just
+    confirming this looks like a working FHIR server (e.g. the CDS Hooks sandbox's own
+    "Change FHIR Server" check, which GETs /Patient with no filter), or, notably, the
+    sandbox's "Change Patient" picker itself, which populates its dropdown from exactly
+    this search. Returns every id in ALL_KNOWN_PATIENT_IDS that resolves under the current
+    DATA_BACKEND -- under "memory" that's just the 2 original SMART patients; under
+    "healthlake" it's those 2 plus provider/chart_data.py's 4 EHR patients too, since
+    HealthLake unifies both services' data (see payer/smart_patient_data.py)."""
+    if patient:
+        chart = await get_chart(patient)
+        patients = [chart.patient] if chart else []
+    else:
+        charts = await asyncio.gather(*(get_chart(pid) for pid in ALL_KNOWN_PATIENT_IDS))
+        patients = [chart.patient for chart in charts if chart is not None]
     return fhir_response(make_bundle(patients, bundle_type="searchset"))
 
 
 @router.get("/fhir/Coverage")
-def search_coverage(patient: str | None = None):
-    chart = get_chart(patient) if patient else None
+async def search_coverage(patient: str | None = None):
+    chart = await get_chart(patient) if patient else None
     return fhir_response(make_bundle([chart.coverage] if chart else [], bundle_type="searchset"))
 
 
 @router.get("/fhir/Condition")
-def search_condition(patient: str | None = None):
-    chart = get_chart(patient) if patient else None
+async def search_condition(patient: str | None = None):
+    chart = await get_chart(patient) if patient else None
     return fhir_response(make_bundle(chart.conditions if chart else [], bundle_type="searchset"))
 
 
 @router.get("/fhir/Procedure")
-def search_procedure(patient: str | None = None):
-    chart = get_chart(patient) if patient else None
+async def search_procedure(patient: str | None = None):
+    chart = await get_chart(patient) if patient else None
     return fhir_response(make_bundle(chart.procedures if chart else [], bundle_type="searchset"))
 
 
 @router.get("/fhir/Observation")
-def search_observation(patient: str | None = None):
-    chart = get_chart(patient) if patient else None
+async def search_observation(patient: str | None = None):
+    chart = await get_chart(patient) if patient else None
     return fhir_response(make_bundle(chart.observations if chart else [], bundle_type="searchset"))
 
 

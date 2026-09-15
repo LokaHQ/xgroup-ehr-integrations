@@ -19,11 +19,17 @@ FHIR search evaluation a Subscriptions server would perform.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
+from fhir.resources.R4B.claim import Claim
 from fhir.resources.R4B.claimresponse import ClaimResponse
+from fhir.resources.R4B.questionnaireresponse import QuestionnaireResponse
 from fhir.resources.R4B.subscription import Subscription
+
+from shared import healthlake_client
+from shared.healthlake_config import DATA_BACKEND
 
 ASYNC_REVIEW_DELAY_SECONDS = 60.0
 
@@ -41,12 +47,43 @@ _CLAIM_RECORDS: dict[str, ClaimRecord] = {}
 _SUBSCRIPTIONS: dict[str, Subscription] = {}
 
 
-def save_claim_response(claim_id: str, claim_response: ClaimResponse, status: str) -> None:
+async def save_claim_response(
+    claim_id: str,
+    claim_response: ClaimResponse,
+    status: str,
+    claim: Claim | None = None,
+    questionnaire_response: QuestionnaireResponse | None = None,
+) -> None:
     _CLAIM_RECORDS[claim_id] = ClaimRecord(claim_id, status, claim_response)
+    if DATA_BACKEND != "healthlake":
+        return
+    # Submit the claim data to HealthLake -- the Claim/QuestionnaireResponse are only
+    # written once (the initial $submit call passes them; the later resolved-decision
+    # save from _run_peer_to_peer_review doesn't need to re-send them), the ClaimResponse
+    # is (re-)written every time the decision changes.
+    if claim is not None:
+        await healthlake_client.put("Claim", claim.id, json.loads(claim.json(exclude_none=True)))
+    if questionnaire_response is not None and questionnaire_response.id:
+        await healthlake_client.put(
+            "QuestionnaireResponse",
+            questionnaire_response.id,
+            json.loads(questionnaire_response.json(exclude_none=True)),
+        )
+    await healthlake_client.put(
+        "ClaimResponse", claim_response.id, json.loads(claim_response.json(exclude_none=True))
+    )
 
 
-def get_claim_record(claim_id: str) -> ClaimRecord | None:
-    return _CLAIM_RECORDS.get(claim_id)
+async def get_claim_record(claim_id: str) -> ClaimRecord | None:
+    record = _CLAIM_RECORDS.get(claim_id)
+    if record is None or DATA_BACKEND != "healthlake":
+        return record
+    # Pull the ClaimResponse back from HealthLake by id -- a real read of what
+    # save_claim_response wrote above, not just this process's own copy of it.
+    persisted = await healthlake_client.read("ClaimResponse", record.claim_response.id)
+    if persisted is None:
+        return record
+    return ClaimRecord(claim_id, record.status, ClaimResponse.parse_obj(persisted))
 
 
 def register_subscription(subscription: Subscription) -> str | None:

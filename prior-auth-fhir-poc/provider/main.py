@@ -15,7 +15,7 @@ from fhir.resources.R4B.parameters import Parameters
 from pydantic import BaseModel
 
 from provider import claim_records
-from provider.chart_data import CHARTS, get_chart
+from provider.chart_data import KNOWN_PATIENT_IDS, get_chart
 from provider.crd_client import build_draft_service_request, fire_order_select
 from provider.dtr_client import (
     build_questionnaire_response,
@@ -48,12 +48,12 @@ def health():
 
 @app.get("/patients")
 def list_patients():
-    return {"patients": list(CHARTS.keys())}
+    return {"patients": KNOWN_PATIENT_IDS}
 
 
 @app.get("/patients/{patient_id}/chart")
-def get_patient_chart(patient_id: str):
-    chart = get_chart(patient_id)
+async def get_patient_chart(patient_id: str):
+    chart = await get_chart(patient_id)
     if chart is None:
         raise HTTPException(status_code=404, detail=f"Unknown patient '{patient_id}'")
     return {
@@ -67,7 +67,7 @@ def get_patient_chart(patient_id: str):
 
 @app.post("/orders")
 async def place_order(order: PlaceOrderRequest):
-    chart = get_chart(order.patient_id)
+    chart = await get_chart(order.patient_id)
     if chart is None:
         raise HTTPException(status_code=404, detail=f"Unknown patient '{order.patient_id}'")
 

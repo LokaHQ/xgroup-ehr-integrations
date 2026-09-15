@@ -9,6 +9,19 @@ services:
       CQL_ENGINE_BASE_URL: "http://cql-engine:8082"
       PAYER_PUBLIC_BASE_URL: "http://localhost:8001"
       DTR_APP_PUBLIC_BASE_URL: "http://localhost:8003"
+      # Uncomment to read/write real AWS HealthLake instead of in-memory fixtures --
+      # see README.md's "Running against real AWS HealthLake" section. Also uncomment
+      # the volumes: block below to reuse your host's `aws sso login` session -- the
+      # container reads the same ~/.aws/config + cached SSO token your host AWS CLI
+      # uses (mounted read-only, nothing copied into the image); run `aws sso login
+      # --profile <profile>` on the host first if the cached token has expired.
+      DATA_BACKEND: "healthlake"
+      HEALTHLAKE_DATASTORE_ENDPOINT: "https://healthlake.us-east-1.amazonaws.com/datastore/29c2072356bac388e0019292032be0c0/r4/"
+      HEALTHLAKE_REGION: "us-east-1"
+      AWS_PROFILE: "loka-health-dev"
+    volumes:
+      - ${HOME}/.aws/config:/root/.aws/config:ro
+      - ${HOME}/.aws/sso/cache:/root/.aws/sso/cache:ro
     depends_on:
       - cql-engine
 
@@ -35,6 +48,14 @@ services:
       PAYER_BASE_URL: "http://payer:8001"
       CQL_ENGINE_BASE_URL: "http://cql-engine:8082"
       PROVIDER_BASE_URL: "http://provider:8000"
+      # See the payer service above -- same HealthLake opt-in, same SSO mount, same caveats.
+      DATA_BACKEND: "healthlake"
+      HEALTHLAKE_DATASTORE_ENDPOINT: "https://healthlake.us-east-1.amazonaws.com/datastore/29c2072356bac388e0019292032be0c0/r4/"
+      HEALTHLAKE_REGION: "us-east-1"
+      AWS_PROFILE: "loka-health-dev"
+    volumes:
+      - ${HOME}/.aws/config:/root/.aws/config:ro
+      - ${HOME}/.aws/sso/cache:/root/.aws/sso/cache:ro
     depends_on:
       - payer
       - cql-engine

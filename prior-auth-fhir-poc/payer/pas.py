@@ -127,7 +127,7 @@ async def _run_peer_to_peer_review(claim: Claim, original_reason: str) -> None:
         ),
     )
     claim_response = _build_claim_response(claim, final_result)
-    save_claim_response(claim.id, claim_response, status="resolved")
+    await save_claim_response(claim.id, claim_response, status="resolved", claim=claim)
     await _notify_subscriber(claim.id, claim_response)
 
 
@@ -157,10 +157,14 @@ async def claim_submit(request: Request, background_tasks: BackgroundTasks):
     claim_response = _build_claim_response(claim, result)
 
     if result.outcome == "pended":
-        save_claim_response(claim.id, claim_response, status="pended")
+        await save_claim_response(
+            claim.id, claim_response, status="pended", claim=claim, questionnaire_response=qr
+        )
         background_tasks.add_task(_run_peer_to_peer_review, claim, result.reason)
     else:
-        save_claim_response(claim.id, claim_response, status="resolved")
+        await save_claim_response(
+            claim.id, claim_response, status="resolved", claim=claim, questionnaire_response=qr
+        )
 
     response_bundle = make_bundle([claim_response], bundle_type="collection")
     return fhir_response(wrap_bundle_in_parameters(response_bundle))
@@ -180,7 +184,7 @@ async def claim_inquire(request: Request):
     if not claim_id:
         raise HTTPException(status_code=400, detail="Parameters must include a 'claimId' valueString")
 
-    record = get_claim_record(claim_id)
+    record = await get_claim_record(claim_id)
     if record is None:
         raise HTTPException(status_code=404, detail=f"No claim on file with id '{claim_id}'")
 

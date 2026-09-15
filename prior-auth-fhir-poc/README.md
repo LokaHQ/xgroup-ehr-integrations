@@ -489,11 +489,24 @@ container regardless of your host JDK.
 ### Option 1: Docker Compose
 
 ```bash
+aws sso login --profile loka-health-dev   # or your own profile -- see below
 docker compose up --build
 ```
 
 Payer on `:8001`, `cql-engine` on `:8082`, provider on `:8000`, DTR SMART app
 (`dtr-app/`) on `:8003`.
+
+**Note:** `docker-compose.yml` is currently configured with
+`DATA_BACKEND=healthlake` enabled by default for the `payer` and `provider`
+services, mounting your host's `~/.aws/config` + cached SSO token
+(`~/.aws/sso/cache`) read-only into each container so they can reuse your
+local `aws sso login` session -- no credentials are baked into the images.
+This means `docker compose up` now needs a live AWS SSO session (`aws sso
+login --profile loka-health-dev`) and network access to the HealthLake
+datastore referenced in the compose file; see "Running against real AWS
+HealthLake" below for the full picture, and comment the `DATA_BACKEND`/
+`HEALTHLAKE_*`/`AWS_PROFILE`/`volumes` lines back out in `docker-compose.yml`
+if you'd rather default back to the zero-AWS-dependency in-memory fixtures.
 
 ### Option 2: Locally
 
@@ -598,6 +611,129 @@ already exist -- requires JDK 17+ findable via `/usr/libexec/java_home -v 17+`,
 each scenario -- a real integration test of the HTTP + CQL evaluation
 contract between services, not mocks.
 
+## Running against real AWS HealthLake
+
+By default this POC keeps every patient chart and submitted claim in Python
+memory (`provider/chart_data.py`, `payer/smart_patient_data.py`,
+`payer/subscriptions.py`) -- no AWS dependency, which is what
+`docker compose up`, the walkthrough above, and the test suite all use.
+Setting `DATA_BACKEND=healthlake` switches the provider and payer to instead
+pull chart data from, and submit claims to, a **real AWS HealthLake FHIR R4
+data store** over SigV4-signed REST calls
+([`shared/healthlake_client.py`](shared/healthlake_client.py)) -- genuine
+reads and writes, verified against a live datastore, not a second mock.
+
+This is a **data-store-only** integration: [`payer/crd.py`](payer/crd.py),
+[`payer/dtr.py`](payer/dtr.py), and [`payer/pas.py`](payer/pas.py) keep doing
+their own CRD/DTR/PAS operation logic exactly as before (policy lookup, real
+CQL evaluation, adjudication) -- HealthLake replaces the Python dicts those
+modules used to read/write, not the operations themselves. See "Mapping this
+POC onto AWS HealthLake" below for why this doesn't call HealthLake's own
+native `$submit`/`$inquire`/`$questionnaire-package` operations instead.
+
+| Resource | Direction | Where |
+|---|---|---|
+| `Patient`, `Coverage`, `Condition`, `Procedure`, `Observation` | pulled | `provider/chart_data.py` (EHR's 4 demo patients), `payer/smart_patient_data.py` (2 CDS Hooks sandbox patients) |
+| `Claim`, `QuestionnaireResponse` | pushed, on `Claim/$submit` | `payer/subscriptions.py`'s `save_claim_response` |
+| `ClaimResponse` | pushed on every decision, pulled back on `Claim/$inquire` | `payer/subscriptions.py`'s `get_claim_record` |
+
+`Questionnaire`/`Library` definitions stay code-defined (payer-authored
+documentation-requirement configuration, not member data), and the
+pended-claim `Subscription` registry (`payer/subscriptions.py`'s
+`_SUBSCRIPTIONS`) stays in-memory (ephemeral notification routing, not
+clinical data) regardless of `DATA_BACKEND`.
+
+### Setup
+
+1. Create (or reuse) a HealthLake FHIR R4 data store with the `AWS_AUTH`
+   (SigV4) authorization strategy:
+   ```bash
+   aws healthlake create-fhir-datastore --datastore-type-version R4 \
+     --datastore-name my-poc-datastore \
+     --identity-provider-configuration AuthorizationStrategy=AWS_AUTH \
+     --profile <your-profile> --region us-east-1
+   aws healthlake describe-fhir-datastore --datastore-id <id> --profile <your-profile> --region us-east-1
+   ```
+   Note the `DatastoreEndpoint` from the output, e.g.
+   `https://healthlake.us-east-1.amazonaws.com/datastore/<datastore-id>/r4/`.
+
+2. Grant the identity you'll run this POC as (an IAM user, role, or SSO
+   profile) at minimum:
+   ```json
+   {
+     "Effect": "Allow",
+     "Action": [
+       "healthlake:CreateResource",
+       "healthlake:ReadResource",
+       "healthlake:UpdateResource",
+       "healthlake:SearchWithGet",
+       "healthlake:SearchWithPost"
+     ],
+     "Resource": "arn:aws:healthlake:us-east-1:<account-id>:datastore/fhir/<datastore-id>"
+   }
+   ```
+
+3. Install dependencies (`boto3` was added for SigV4 signing) and seed the
+   datastore with this POC's fixture patients:
+   ```bash
+   pip install -r requirements.txt
+   export AWS_PROFILE=<your-profile>          # or run where an instance/task role is attached
+   export HEALTHLAKE_DATASTORE_ENDPOINT="https://healthlake.us-east-1.amazonaws.com/datastore/<datastore-id>/r4/"
+   export HEALTHLAKE_REGION=us-east-1
+   python3 scripts/seed_healthlake.py
+   ```
+   Safe to re-run ([`scripts/seed_healthlake.py`](scripts/seed_healthlake.py)
+   submits every resource as a `PUT` against its existing fixture id) and
+   only ever touches *this POC's own* resource ids -- it won't disturb any
+   other data already in a shared datastore.
+
+4. Start the services with `DATA_BACKEND=healthlake` and the same
+   `HEALTHLAKE_*` variables on **both** the payer and the provider. Easiest:
+   `docker compose up --build` (see "Option 1" above) -- `docker-compose.yml`
+   already has this enabled by default, mounting your host's
+   `~/.aws/config` + cached SSO token into each container read-only, so it
+   just needs a live `aws sso login --profile loka-health-dev` session.
+   Running locally instead ("Option 2" above) works the same way and also
+   inherits your `~/.aws` credentials/profile automatically:
+   ```bash
+   # terminal 1
+   DATA_BACKEND=healthlake \
+   HEALTHLAKE_DATASTORE_ENDPOINT="https://healthlake.us-east-1.amazonaws.com/datastore/<datastore-id>/r4/" \
+   HEALTHLAKE_REGION=us-east-1 \
+     uvicorn payer.main:app --port 8001
+
+   # terminal 2 (JDK 17+ -- see "Running it" above; untouched by this integration)
+   cd cql-engine && mvn clean package && java -jar target/cql-engine.jar
+
+   # terminal 3
+   DATA_BACKEND=healthlake \
+   HEALTHLAKE_DATASTORE_ENDPOINT="https://healthlake.us-east-1.amazonaws.com/datastore/<datastore-id>/r4/" \
+   HEALTHLAKE_REGION=us-east-1 \
+     uvicorn provider.main:app --port 8000
+   ```
+   If `docker compose up` is already running, stop it first
+   (`docker compose stop`) -- both setups bind the same ports (8000/8001/8082),
+   and `localhost` can silently resolve to whichever one bound first.
+
+5. Run `python3 scripts/demo.py` as usual -- same output as the
+   memory-backed run (same fixture data -> same CQL results -> same
+   adjudication outcomes), except the chart data really came from HealthLake
+   and the submitted `Claim`/`QuestionnaireResponse`/`ClaimResponse` are now
+   real resources there too. Verify directly:
+   ```bash
+   curl --request GET \
+     "https://healthlake.us-east-1.amazonaws.com/datastore/<datastore-id>/r4/ClaimResponse?patient=Patient/patient-approved-conservative" \
+     --aws-sigv4 "aws:amz:us-east-1:healthlake" \
+     --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+     --header "x-amz-security-token:$AWS_SESSION_TOKEN" \
+     --header "Accept: application/fhir+json"
+   ```
+
+**Note:** HealthLake's search index lags writes by roughly 10 seconds --
+wait a beat after the seed script (or a `$submit`) before *searching* for
+what it just wrote; direct `GET {ResourceType}/{id}` reads by id are
+immediately consistent.
+
 ## Testing with the public CDS Hooks sandbox
 
 The payer's CRD service (`payer/crd.py`), mock SMART-on-FHIR server
@@ -620,13 +756,35 @@ reachable (Docker Compose or locally, see above).
    SMART-enabled FHIR server", against the sandbox's own default FHIR
    server) -- see `payer/smart_fhir.py`'s module docstring for why.
 
-The payer only knows two demo patients (`payer/smart_patient_data.py`), and
-which one you need depends on the view:
+With `DATA_BACKEND=memory` (the default) the payer only knows two demo
+patients (`payer/smart_patient_data.py`), and which one you need depends on
+the view:
 
 | Patient (gear icon -> **Change Patient**) | ID | Scenario |
 |---|---|---|
 | Daniel X Adams *(sandbox default)* | `smart-1288992` | Lumbar MRI (imaging) |
 | Maria Reyes | `smart-2288992` | Busulfan (medication) |
+
+With `DATA_BACKEND=healthlake` (see "Running against real AWS HealthLake"
+above), the payer's SMART-on-FHIR server also serves `provider/chart_data.py`'s
+4 EHR patients from the same HealthLake data store, so the sandbox's **Change
+Patient** picker offers all six -- letting you drive all four PAMA Imaging
+outcomes through the actual sandbox UI, not just the one `smart-1288992`
+covers:
+
+| Patient (gear icon -> **Change Patient**) | ID | Scenario | Outcome |
+|---|---|---|---|
+| Daniel X Adams *(sandbox default)* | `smart-1288992` | Lumbar MRI (imaging) | Approved (expedited) |
+| Maria Reyes | `smart-2288992` | Busulfan (medication) | Approved |
+| Maria Alvarez | `patient-approved-conservative` | Lumbar MRI (imaging) | Approved |
+| David Chen | `patient-red-flag` | Lumbar MRI (imaging) | Approved (expedited) |
+| Grace Okafor | `patient-denied` | Lumbar MRI (imaging) | Denied |
+| Linh Nguyen | `patient-pended-incomplete-docs` | Lumbar MRI (imaging) | Pended -> async peer-to-peer review -> Denied |
+
+Only try the PAMA Imaging flow (`72148`) with those last four -- they don't
+have Busulfan-relevant chart data, so selecting Rx View/Rx Sign for any of
+them will come back "Pended" for missing documentation instead of a
+meaningful Busulfan test (use Maria Reyes for that).
 
 ### Patient View
 
@@ -712,18 +870,26 @@ payer or EHR integration without substantial additional work.
 
 ## Mapping this POC onto AWS HealthLake
 
-AWS [announced native CMS-0057-F support in HealthLake in May
-2026](https://aws.amazon.com/about-aws/whats-new/2026/05/aws-healthlake-cms-cms-0057-f/):
-a dedicated Prior Authorization API implementing **CRD 2.1.0, DTR 2.1.0, and
-PAS 2.1.0** as real, callable operations. The annotations below are grounded
-directly in the [HealthLake developer
-guide](https://docs.aws.amazon.com/healthlake/latest/devguide/what-is.html)'s
-actual operation reference pages (`$submit`, `$inquire`,
-`$questionnaire-package`) and an AWS reference-architecture blog post for
-CRD/CDS Hooks -- not just the feature announcement -- so the "replaces" vs
-"still your problem" split below reflects what those pages document, not
-marketing copy. Same diagram as above, annotated with where each step would
-land if the payer side of this POC (`payer/`) ran on HealthLake instead:
+**Update, verified against the live dev guide and a real datastore:** the
+native CMS-0057-F Prior Authorization API described below is genuinely real
+-- confirmed against the HealthLake dev guide's ["HealthLake for
+Payers"](https://docs.aws.amazon.com/healthlake/latest/devguide/reference-industry-payers.html)
+page and the [May 2026 announcement](https://aws.amazon.com/about-aws/whats-new/2026/05/aws-healthlake-cms-cms-0057-f/),
+not this POC's own speculation. But it lives behind a separate REST path
+(`/priorauthservice/v2/r4/`) that requires a data store provisioned with the
+**`SMART_ON_FHIR`** authorization strategy plus a Cognito/OIDC identity
+provider and a Lambda token decoder -- infra a plain `AWS_AUTH` datastore
+(SigV4 only, the kind you'd spin up quickest) doesn't have. **What's actually
+implemented in this repo is the narrower, immediately-achievable slice: using
+a plain `AWS_AUTH` HealthLake datastore purely as the FHIR R4 data store**
+(`Patient`/`Coverage`/`Condition`/`Procedure`/`Observation`/`Claim`/
+`QuestionnaireResponse`/`ClaimResponse`, over plain SigV4-signed REST) behind
+this POC's own CRD/DTR/PAS logic -- see "Running against real AWS
+HealthLake" above. The rest of this section is the road not (yet) taken:
+what calling HealthLake's *native* Prior Auth operations directly would
+additionally require and replace, verified against the same dev guide pages
+(`$submit`, `$inquire`, `$questionnaire-package`) and an AWS
+reference-architecture blog post for CRD/CDS Hooks:
 
 ```mermaid
 sequenceDiagram
@@ -777,12 +943,16 @@ sequenceDiagram
 | PAS | `Claim/$submit` and `Claim/$inquire` -- real IG-conformant operations, request validation against PAS profiles, resource persistence/versioning, idempotency (`412` on duplicate submission) | The adjudication decision itself (`payer/rules.py`), and -- notably -- the Subscription/webhook push this POC just added, since HealthLake's own documented PAS workflow is submit-then-poll, the exact pattern the IG's own spec text (and this POC, after this session's fix) argues against |
 
 Net: HealthLake is a genuinely real, current (GA as of this writing) option for
-the *data-store-and-transport* layer of this same architecture -- it would let
-`payer/main.py` mostly disappear -- but it does not replace `payer/rules.py`'s
-adjudication logic, `payer/crd.py`'s coverage rules, or (per its own docs) the
-async-notification gap this session's fix addressed. Verify all of this
-against HealthLake's current docs before treating it as a checklist --
-managed-service capabilities change faster than any POC's README can track.
+the *data-store-and-transport* layer of this same architecture -- calling its
+native Prior Auth operations directly would let `payer/pas.py` and
+`payer/dtr.py` mostly disappear -- but it requires provisioning a
+`SMART_ON_FHIR` datastore plus a Cognito/OIDC identity provider first (a
+bigger infra lift than the `AWS_AUTH` datastore this repo actually uses), and
+even then does not replace `payer/rules.py`'s adjudication logic,
+`payer/crd.py`'s coverage rules, or (per its own docs) the async-notification
+gap this POC's Subscription push closes. Verify all of this against
+HealthLake's current docs before treating it as a checklist -- managed-service
+capabilities change faster than any POC's README can track.
 
 ## Extending this POC
 
@@ -800,3 +970,9 @@ managed-service capabilities change faster than any POC's README can track.
   utilization-management/medical-policy engine to move further toward IG
   conformance (DTR prepopulation already runs on a real CQL engine --
   see `cql-engine/`).
+- Go from "HealthLake as data store" (implemented, see "Running against real
+  AWS HealthLake" above) to "HealthLake as the Prior Auth API itself" --
+  provision a `SMART_ON_FHIR` datastore + Cognito/OIDC identity provider and
+  call its native `$submit`/`$inquire`/`$questionnaire-package` directly,
+  retiring most of `payer/pas.py`/`payer/dtr.py` (see "Mapping this POC onto
+  AWS HealthLake" above for what that would and wouldn't replace).

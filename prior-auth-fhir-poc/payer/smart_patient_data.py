@@ -34,6 +34,10 @@ from fhir.resources.R4B.condition import Condition
 from fhir.resources.R4B.coverage import Coverage
 from fhir.resources.R4B.observation import Observation
 from fhir.resources.R4B.patient import Patient
+from fhir.resources.R4B.procedure import Procedure
+
+from shared import healthlake_client
+from shared.healthlake_config import DATA_BACKEND
 
 LUMBAR_MRI_PATIENT_ID = "smart-1288992"
 BUSULFAN_PATIENT_ID = "smart-2288992"
@@ -45,7 +49,7 @@ class SmartPatientChart:
     patient: Patient
     coverage: Coverage
     conditions: list[Condition] = field(default_factory=list)
-    procedures: list = field(default_factory=list)
+    procedures: list[Procedure] = field(default_factory=list)
     observations: list[Observation] = field(default_factory=list)
 
 
@@ -160,6 +164,46 @@ PATIENTS: dict[str, SmartPatientChart] = {
     BUSULFAN_PATIENT_ID: _build_busulfan_patient_chart(),
 }
 
+# provider/chart_data.py's 4 EHR demo patients -- a separate, independent fixture set by
+# design (see module docstring), but all four use the same lumbar-mri-pa scenario as
+# LUMBAR_MRI_PATIENT_ID above, so once DATA_BACKEND=healthlake unifies both services
+# against the same real HealthLake data, they're worth exposing here too so the CDS Hooks
+# sandbox's "Change Patient" picker can drive all four PAMA Imaging outcomes (approved /
+# approved-expedited / denied / pended), not just the one LUMBAR_MRI_PATIENT_ID covers.
+# Listed by id only -- no chart data is duplicated here. Not resolvable under the "memory"
+# backend, since these ids only exist in provider/chart_data.py's in-memory fixtures, not
+# this module's PATIENTS dict; get_chart(...) below returns None for them in that case.
+PROVIDER_PATIENT_IDS: list[str] = [
+    "patient-approved-conservative",
+    "patient-red-flag",
+    "patient-denied",
+    "patient-pended-incomplete-docs",
+]
 
-def get_chart(patient_id: str) -> SmartPatientChart | None:
+# Every patient id this mock SMART-on-FHIR server can be asked about -- used by
+# search_patient's no-filter branch (payer/smart_fhir.py) to populate the sandbox's
+# "Change Patient" list.
+ALL_KNOWN_PATIENT_IDS: list[str] = [*PATIENTS.keys(), *PROVIDER_PATIENT_IDS]
+
+
+async def _get_chart_from_healthlake(patient_id: str) -> SmartPatientChart | None:
+    patient = await healthlake_client.read("Patient", patient_id)
+    if patient is None:
+        return None
+    coverages = await healthlake_client.search_all("Coverage", {"beneficiary": f"Patient/{patient_id}"})
+    conditions = await healthlake_client.search_all("Condition", {"subject": f"Patient/{patient_id}"})
+    procedures = await healthlake_client.search_all("Procedure", {"subject": f"Patient/{patient_id}"})
+    observations = await healthlake_client.search_all("Observation", {"subject": f"Patient/{patient_id}"})
+    return SmartPatientChart(
+        patient=Patient.parse_obj(patient),
+        coverage=Coverage.parse_obj(coverages[0]),
+        conditions=[Condition.parse_obj(c) for c in conditions],
+        procedures=[Procedure.parse_obj(p) for p in procedures],
+        observations=[Observation.parse_obj(o) for o in observations],
+    )
+
+
+async def get_chart(patient_id: str) -> SmartPatientChart | None:
+    if DATA_BACKEND == "healthlake":
+        return await _get_chart_from_healthlake(patient_id)
     return PATIENTS.get(patient_id)
