@@ -1,0 +1,5 @@
+[lint]
+# pyflakes, pycodestyle, isort, bugbear
+select = ["F", "E", "W", "I001", "B"]
+# B008 messes with FastAPI's Depends()
+ignore = ["B008"]

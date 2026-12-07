@@ -1,0 +1,17 @@
+[project]
+name = "ehr-smart-on-fhir-poc"
+version = "0.1.0"
+description = "SMART on FHIR implementation PoC"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.159.1",
+    "httpx>=0.28.1",
+    "strands-agents[ollama]>=1.62.0",
+    "uvicorn>=0.54.0",
+]
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.7.0",
+]
