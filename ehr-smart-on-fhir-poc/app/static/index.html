@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Patient chat - SMART on FHIR PoC</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f7f8;
+    --surface: #ffffff;
+    --text: #1b2126;
+    --muted: #5b6770;
+    --line: #d8dee3;
+    --accent: #1d6a85;
+    --accent-text: #ffffff;
+    --user: #e3eff3;
+    --danger: #a3342a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181b;
+      --surface: #1c2227;
+      --text: #e6eaed;
+      --muted: #9aa6af;
+      --line: #2f383e;
+      --accent: #5db1cd;
+      --accent-text: #0d1316;
+      --user: #1e3640;
+      --danger: #ef8b81;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { width: 100%; max-width: 760px; margin: 0 auto; padding: 0 16px; }
+  .sr {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap;
+  }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  #banner { background: var(--surface); border-bottom: 1px solid var(--line); }
+  #banner .wrap { padding-top: 12px; padding-bottom: 12px; }
+  #who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+  #who strong { font-size: 17px; font-weight: 600; }
+  #who span { color: var(--muted); font-size: 14px; }
+  #banner.bad #who strong { color: var(--danger); }
+
+  details { margin-top: 8px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  pre {
+    margin: 8px 0 0; padding: 10px 12px; overflow: auto;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre-wrap; word-break: break-word;
+  }
+
+  #scroll { flex: 1; overflow-y: auto; }
+  #log { display: flex; flex-direction: column; gap: 12px; padding-top: 16px; padding-bottom: 16px; }
+  .msg {
+    max-width: 88%; padding: 9px 13px; border-radius: 10px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.user { align-self: flex-end; background: var(--user); }
+  .msg.agent { align-self: flex-start; background: var(--surface); border: 1px solid var(--line); }
+  .msg.pending { color: var(--muted); }
+  .msg.error { border-color: var(--danger); color: var(--danger); }
+  .msg .tools { white-space: normal; }
+
+  #empty { color: var(--muted); }
+  #empty p { margin: 0 0 10px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    font: inherit; font-size: 14px; color: var(--text); cursor: pointer;
+    background: var(--surface); border: 1px solid var(--line);
+    border-radius: 999px; padding: 5px 12px;
+  }
+  .chip:hover { border-color: var(--accent); }
+
+  footer { background: var(--surface); border-top: 1px solid var(--line); }
+  footer .wrap { padding-top: 12px; padding-bottom: 12px; }
+  #composer { display: flex; gap: 8px; align-items: flex-end; }
+  #msg {
+    flex: 1; resize: none; font: inherit; color: var(--text);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px;
+  }
+  #send {
+    font: inherit; font-weight: 500; cursor: pointer;
+    background: var(--accent); color: var(--accent-text);
+    border: 0; border-radius: 8px; padding: 9px 18px;
+  }
+  #send:disabled, #msg:disabled { opacity: 0.5; cursor: not-allowed; }
+  .hint { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1 class="sr">Patient chat</h1>
+
+  <header id="banner">
+    <div class="wrap">
+      <div id="who"><strong>Loading launch context</strong></div>
+      <details id="ctx" hidden>
+        <summary>Launch context from the token response</summary>
+        <pre id="ctx-json"></pre>
+      </details>
+    </div>
+  </header>
+
+  <main id="scroll">
+    <div class="wrap" id="log" aria-live="polite">
+      <div id="empty" hidden>
+        <p>Ask about the patient in context. Try:</p>
+        <div class="chips">
+          <button type="button" class="chip" data-prompt="Summarize this patient's active conditions.">Active conditions</button>
+          <button type="button" class="chip" data-prompt="What are the most recent lab results?">Recent labs</button>
+          <button type="button" class="chip" data-prompt="List this patient's current medications.">Current medications</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <form id="composer">
+        <label class="sr" for="msg">Message</label>
+        <textarea id="msg" rows="2" placeholder="Ask about this patient" disabled></textarea>
+        <button id="send" type="submit" disabled>Send</button>
+      </form>
+      <p class="hint">Each message is answered on its own. Earlier messages are not sent to the agent.</p>
+    </div>
+  </footer>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const ui = {
+    banner: $('banner'), who: $('who'), ctx: $('ctx'), ctxJson: $('ctx-json'),
+    scroll: $('scroll'), log: $('log'), empty: $('empty'),
+    form: $('composer'), msg: $('msg'), send: $('send'),
+  };
+  let ready = false;
+  let busy = false;
+
+  function el(tag, text) {
+    const n = document.createElement(tag);
+    n.textContent = text;
+    return n;
+  }
+
+  function sync() {
+    ui.msg.disabled = !ready;
+    ui.send.disabled = !ready || busy;
+  }
+
+  function setReady(value) {
+    ready = value;
+    sync();
+  }
+
+  function showBanner(title, details, bad) {
+    ui.banner.classList.toggle('bad', Boolean(bad));
+    ui.who.replaceChildren(el('strong', title), ...details.map((d) => el('span', d)));
+  }
+
+  function renderContext(ctx) {
+    const p = ctx.patient || {};
+    if (!p.id) {
+      showBanner('No patient in the launch context', ['Relaunch from a patient chart.'], true);
+      ui.ctxJson.textContent = JSON.stringify(ctx, null, 2);
+      ui.ctx.hidden = false;
+      return;
+    }
+    const details = [`ID ${p.id}`];
+    if (p.birth_date) details.push(`DOB ${p.birth_date}`);
+    if (p.gender) details.push(p.gender);
+    showBanner(p.name || `Patient ${p.id}`, details, false);
+    ui.ctxJson.textContent = JSON.stringify(ctx, null, 2);
+    ui.ctx.hidden = false;
+    ui.empty.hidden = false;
+    setReady(true);
+  }
+
+  async function loadContext() {
+    try {
+      const res = await fetch('/whoami', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        showBanner('No SMART session', ['Start this app from the EHR launch, for example Epic\'s sandbox launch tool.'], true);
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      renderContext(await res.json());
+    } catch (err) {
+      showBanner('Could not load the launch context', [err.message], true);
+    }
+  }
+
+  function addMessage(role, text, extraClass) {
+    ui.empty.hidden = true;
+    const n = document.createElement('div');
+    n.className = ['msg', role, extraClass].filter(Boolean).join(' ');
+    n.textContent = text;
+    ui.log.appendChild(n);
+    ui.scroll.scrollTop = ui.scroll.scrollHeight;
+    return n;
+  }
+
+  function addToolCalls(node, calls) {
+    if (!Array.isArray(calls) || calls.length === 0) return;
+    const d = document.createElement('details');
+    d.className = 'tools';
+    d.append(el('summary', `Tool calls (${calls.length})`), el('pre', JSON.stringify(calls, null, 2)));
+    node.appendChild(d);
+  }
+
+  async function errorText(res) {
+    try {
+      const body = await res.json();
+      if (typeof body.detail === 'string') return body.detail;
+    } catch (_) { /* not JSON */ }
+    return `Request failed (HTTP ${res.status}).`;
+  }
+
+  async function ask(raw) {
+    const text = raw.trim();
+    if (!text || busy || !ready) return;
+    busy = true;
+    sync();
+    addMessage('user', text);
+    const pending = addMessage('agent', 'Thinking...', 'pending');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 180000);
+    try {
+      const res = await fetch('/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ message: text }),
+        signal: ctrl.signal,
+      });
+      if (res.status === 401) {
+        setReady(false);
+        throw new Error('The session has expired. Relaunch the app from the EHR.');
+      }
+      if (!res.ok) throw new Error(await errorText(res));
+      const data = await res.json();
+      pending.className = 'msg agent';
+      pending.textContent = data.reply || '(empty reply)';
+      addToolCalls(pending, data.tool_calls);
+    } catch (err) {
+      pending.className = 'msg agent error';
+      pending.textContent = err.name === 'AbortError'
+        ? 'No reply after 3 minutes. A local model may still be loading.'
+        : err.message;
+    } finally {
+      clearTimeout(timer);
+      busy = false;
+      sync();
+      if (ready) ui.msg.focus();
+      ui.scroll.scrollTop = ui.scroll.scrollHeight;
+    }
+  }
+
+  ui.form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = ui.msg.value;
+    ui.msg.value = '';
+    ask(text);
+  });
+
+  ui.msg.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      ui.form.requestSubmit();
+    }
+  });
+
+  document.querySelectorAll('.chip').forEach((b) => {
+    b.addEventListener('click', () => ask(b.dataset.prompt));
+  });
+
+  loadContext();
+</script>
+</body>
+</html>
